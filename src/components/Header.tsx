@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { POPULAR_TAIWAN_STOCKS, TaiwanStockInfo, resolveTaiwanSymbol, searchTaiwanStocks } from '../data/taiwanStocks.ts';
-import { Search, TrendingUp, ShieldCheck, Sparkles, Scale } from 'lucide-react';
+import { Search, TrendingUp, ShieldCheck, Sparkles, CandlestickChart } from 'lucide-react';
 
 interface HeaderProps {
   currentSymbol: string;
@@ -140,8 +140,8 @@ export const Header: React.FC<HeaderProps> = ({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Scale size={12} className={activeView === 'margin' ? 'text-amber-300' : 'text-amber-400'} />
-              <span>大盤維持率 & 散戶多空比</span>
+              <CandlestickChart size={12} className={activeView === 'margin' ? 'text-amber-300' : 'text-amber-400'} />
+              <span>大盤K線 · 匯率與籌碼</span>
             </button>
           </div>
         )}

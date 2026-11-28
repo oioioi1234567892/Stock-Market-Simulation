@@ -1,14 +1,18 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { MarketMarginSummary, DailyMarketMarginPoint, DailyMarketInstitutionalMoney } from '../types/stock.ts';
+import {
+  MarketMarginSummary,
+  DailyMarketMarginPoint,
+  DailyFxCandlePoint,
+  DailyMarketInstitutionalMoney,
+} from '../types/stock.ts';
 import { fetchMarketMarginMaintenance } from '../services/api.ts';
 import {
   TrendingUp,
   TrendingDown,
   AlertTriangle,
   RefreshCw,
-  Scale,
-  Activity,
-  Layers,
+  CandlestickChart,
+  DollarSign,
   Calendar,
   Users,
   ArrowDown,
@@ -38,12 +42,17 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
   const [error, setError] = useState<string | null>(null);
 
   // Section anchor references for fast mobile navigation
-  const marginSectionRef = useRef<HTMLDivElement>(null);
+  const taiexSectionRef = useRef<HTMLDivElement>(null);
+  const fxSectionRef = useRef<HTMLDivElement>(null);
   const retailSectionRef = useRef<HTMLDivElement>(null);
 
-  // Hover / Touch tracking for interactive crosshair on margin maintenance chart
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const chartSvgRef = useRef<SVGSVGElement>(null);
+  // Hover / Touch tracking for TAIEX K-line + Turnover chart
+  const [taiexHoverIndex, setTaiexHoverIndex] = useState<number | null>(null);
+  const taiexChartSvgRef = useRef<SVGSVGElement>(null);
+
+  // Hover / Touch tracking for USD/TWD FX K-line chart
+  const [fxHoverIndex, setFxHoverIndex] = useState<number | null>(null);
+  const fxChartSvgRef = useRef<SVGSVGElement>(null);
 
   // Hover / Touch tracking for interactive crosshair on retail sentiment chart
   const [activeRetailIndex, setActiveRetailIndex] = useState<number | null>(null);
@@ -63,13 +72,14 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       const res = await fetchMarketMarginMaintenance(range, forceRefresh);
       if (res && res.series && res.series.length > 0) {
         setData(res);
-        setActiveIndex(null);
+        setTaiexHoverIndex(null);
+        setFxHoverIndex(null);
         setActiveRetailIndex(null);
       } else {
-        setError('未能取得大盤融資與散戶多空比資料，請稍候重試');
+        setError('未能取得大盤K線、匯率與籌碼資料，請稍候重試');
       }
     } catch (e: any) {
-      console.error('Failed to load margin & retail sentiment data:', e);
+      console.error('Failed to load market overview data:', e);
       setError('連線失敗，請檢查網路連線');
     } finally {
       setIsLoading(false);
@@ -81,14 +91,24 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     loadData(timeRange);
   }, [timeRange, loadData]);
 
-  // Active point for Margin Chart
-  const activePoint: DailyMarketMarginPoint | null = useMemo(() => {
+  // Active point for TAIEX K-line & Turnover Chart
+  const activeTaiexPoint: DailyMarketMarginPoint | null = useMemo(() => {
     if (!data || !data.series || data.series.length === 0) return null;
-    if (activeIndex !== null && data.series[activeIndex]) {
-      return data.series[activeIndex];
+    if (taiexHoverIndex !== null && data.series[taiexHoverIndex]) {
+      return data.series[taiexHoverIndex];
     }
     return data.series[data.series.length - 1];
-  }, [data, activeIndex]);
+  }, [data, taiexHoverIndex]);
+
+  // Active point for USD/TWD FX K-line Chart
+  const activeFxPoint: DailyFxCandlePoint | null = useMemo(() => {
+    const fx = data?.usdTwdSeries;
+    if (!fx || fx.length === 0) return null;
+    if (fxHoverIndex !== null && fx[fxHoverIndex]) {
+      return fx[fxHoverIndex];
+    }
+    return fx[fx.length - 1];
+  }, [data, fxHoverIndex]);
 
   // Active point for Retail Sentiment Chart
   const activeRetailPoint: DailyMarketMarginPoint | null = useMemo(() => {
@@ -99,47 +119,66 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     return data.series[data.series.length - 1];
   }, [data, activeRetailIndex]);
 
-  // Chart metrics for Margin Maintenance Chart
-  const chartMetrics = useMemo(() => {
+  // Chart metrics for TAIEX K-Line & Turnover Chart
+  const taiexChartMetrics = useMemo(() => {
     if (!data || !data.series || data.series.length < 2) return null;
 
     const series = data.series;
     const count = series.length;
+    const lows = series.map((s) => s.taiexLow || s.taiexClose);
+    const highs = series.map((s) => s.taiexHigh || s.taiexClose);
+    const ma20s = series.map((s) => s.taiexMa20 ?? s.taiexClose);
+    const minPrice = Math.min(...lows, ...ma20s);
+    const maxPrice = Math.max(...highs, ...ma20s);
+    const pad = (maxPrice - minPrice) * 0.08 || 300;
+    const yPriceMin = Math.max(0, Math.floor((minPrice - pad) / 200) * 200);
+    const yPriceMax = Math.ceil((maxPrice + pad) / 200) * 200;
 
-    const taiexValues = series.map(s => s.taiexClose);
-    const minTaiex = Math.min(...taiexValues);
-    const maxTaiex = Math.max(...taiexValues);
-    const taiexPadding = (maxTaiex - minTaiex) * 0.08 || 500;
-    const yTaiexMin = Math.max(0, Math.floor((minTaiex - taiexPadding) / 500) * 500);
-    const yTaiexMax = Math.ceil((maxTaiex + taiexPadding) / 500) * 500;
-
-    const ratioValues = series.map(s => s.marginMaintenanceRatio);
-    const minRatio = Math.min(...ratioValues);
-    const maxRatio = Math.max(...ratioValues);
-    const yRatioMin = Math.min(125, Math.floor((minRatio - 4) / 5) * 5);
-    const yRatioMax = Math.max(180, Math.ceil((maxRatio + 4) / 5) * 5);
+    const maxTurnover = Math.max(1000, ...series.map((s) => s.taiexTurnoverYi || 0));
+    const yTurnoverMax = Math.ceil((maxTurnover * 1.1) / 500) * 500;
 
     return {
       count,
-      yTaiexMin,
-      yTaiexMax,
-      yRatioMin,
-      yRatioMax,
-      minTaiex,
-      maxTaiex,
-      minRatio,
-      maxRatio,
+      yPriceMin,
+      yPriceMax,
+      yTurnoverMax,
+      minPrice,
+      maxPrice,
     };
   }, [data]);
 
-  // Chart metrics for Retail Sentiment Chart (加權指數 vs 小台散戶多空比)
+  // Chart metrics for USD/TWD FX K-Line Chart
+  const fxChartMetrics = useMemo(() => {
+    const fx = data?.usdTwdSeries;
+    if (!fx || fx.length < 2) return null;
+
+    const count = fx.length;
+    const lows = fx.map((c) => c.low);
+    const highs = fx.map((c) => c.high);
+    const ma20s = fx.map((c) => c.ma20 ?? c.close);
+    const minFx = Math.min(...lows, ...ma20s);
+    const maxFx = Math.max(...highs, ...ma20s);
+    const pad = (maxFx - minFx) * 0.08 || 0.2;
+    const yFxMin = Number((minFx - pad).toFixed(3));
+    const yFxMax = Number((maxFx + pad).toFixed(3));
+
+    return {
+      count,
+      yFxMin,
+      yFxMax,
+      minFx,
+      maxFx,
+    };
+  }, [data]);
+
+  // Chart metrics for Retail Sentiment Chart (加權指數 vs 微台散戶多空比)
   const retailChartMetrics = useMemo(() => {
     if (!data || !data.series || data.series.length < 2) return null;
 
     const series = data.series;
     const count = series.length;
 
-    const taiexValues = series.map(s => s.taiexClose);
+    const taiexValues = series.map((s) => s.taiexClose);
     const minTaiex = Math.min(...taiexValues);
     const maxTaiex = Math.max(...taiexValues);
     const taiexPadding = (maxTaiex - minTaiex) * 0.08 || 500;
@@ -147,8 +186,8 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     const yTaiexMax = Math.ceil((maxTaiex + taiexPadding) / 500) * 500;
 
     // Centered Retail Ratio Y-axis around 0%
-    const retailRatios = series.map(s => s.retailRatio || 0);
-    const maxAbsRatio = Math.max(35, Math.ceil(Math.max(...retailRatios.map(v => Math.abs(v))) / 5) * 5 + 5);
+    const retailRatios = series.map((s) => s.retailRatio || 0);
+    const maxAbsRatio = Math.max(35, Math.ceil(Math.max(...retailRatios.map((v) => Math.abs(v))) / 5) * 5 + 5);
     const yRetailMin = -maxAbsRatio;
     const yRetailMax = maxAbsRatio;
 
@@ -217,22 +256,41 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     setActiveInstDate(institutional30d[clamped].date);
   };
 
-  // Pointer tracking for Margin chart (optimized for mobile touch scrubbing)
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!chartSvgRef.current || !data || !data.series || data.series.length === 0) return;
-    const rect = chartSvgRef.current.getBoundingClientRect();
+  // Pointer tracking for TAIEX K-line + Turnover chart
+  const handleTaiexPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!taiexChartSvgRef.current || !data || !data.series || data.series.length === 0) return;
+    const rect = taiexChartSvgRef.current.getBoundingClientRect();
     if (!rect.width) return;
     const svgX = ((e.clientX - rect.left) / rect.width) * 900;
-    const pLeft = 56;
-    const pRight = 48;
+    const pLeft = 58;
+    const pRight = 18;
     const plotW = 900 - pLeft - pRight;
     const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
     const targetIdx = Math.round(ratio * (data.series.length - 1));
-    setActiveIndex(Math.max(0, Math.min(data.series.length - 1, targetIdx)));
+    setTaiexHoverIndex(Math.max(0, Math.min(data.series.length - 1, targetIdx)));
   };
 
-  const handlePointerLeave = () => {
-    setActiveIndex(null);
+  const handleTaiexPointerLeave = () => {
+    setTaiexHoverIndex(null);
+  };
+
+  // Pointer tracking for USD/TWD K-line chart
+  const handleFxPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const fx = data?.usdTwdSeries;
+    if (!fxChartSvgRef.current || !fx || fx.length === 0) return;
+    const rect = fxChartSvgRef.current.getBoundingClientRect();
+    if (!rect.width) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
+    const pLeft = 54;
+    const pRight = 18;
+    const plotW = 900 - pLeft - pRight;
+    const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
+    const targetIdx = Math.round(ratio * (fx.length - 1));
+    setFxHoverIndex(Math.max(0, Math.min(fx.length - 1, targetIdx)));
+  };
+
+  const handleFxPointerLeave = () => {
+    setFxHoverIndex(null);
   };
 
   // Pointer tracking for Retail Sentiment chart (optimized for mobile touch scrubbing)
@@ -241,8 +299,8 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     const rect = retailChartSvgRef.current.getBoundingClientRect();
     if (!rect.width) return;
     const svgX = ((e.clientX - rect.left) / rect.width) * 900;
-    const pLeft = 56;
-    const pRight = 48;
+    const pLeft = 48;
+    const pRight = 44;
     const plotW = 900 - pLeft - pRight;
     const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
     const targetIdx = Math.round(ratio * (data.series.length - 1));
@@ -259,21 +317,21 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       <div className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-3 sm:p-5 shadow-xl">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-slate-800/80 pb-3">
           <div className="flex items-start sm:items-center gap-2.5 sm:gap-3">
-            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-linear-to-br from-amber-500 to-rose-600 flex items-center justify-center text-white shrink-0 shadow-md">
-              <Scale size={20} className="stroke-[2.5]" />
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-linear-to-br from-rose-500 to-blue-600 flex items-center justify-center text-white shrink-0 shadow-md">
+              <CandlestickChart size={20} className="stroke-[2.5]" />
             </div>
             <div>
               <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
                 <h1 className="text-sm sm:text-lg lg:text-xl font-extrabold text-slate-100 tracking-tight">
-                  大盤融資維持率 & 微台散戶多空比
+                  台股大盤 K線 · 匯率 · 籌碼總覽
                 </h1>
                 <span className="text-[10px] sm:text-[11px] px-2 py-0.5 rounded-full font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                  <span>100% 官方真實數據直連</span>
+                  <span>官方真實數據直連</span>
                 </span>
               </div>
               <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
-                臺灣證交所 (TWSE MI_MARGN) 信用交易 · 期交所 (TAIFEX) 微型臺指 (TMF) 留倉 · Yahoo 加權指數
+                證交所 (TWSE FMTQIK / BFI82U) 成交金額與法人 · 台幣兌美元匯率 (USD/TWD) · 期交所微台 (TMF)
               </p>
             </div>
           </div>
@@ -300,8 +358,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3.5 mt-2.5 sm:mt-3.5">
             {/* KPI 1: 台灣加權指數 */}
             <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg sm:rounded-xl p-2.5 sm:p-3 flex flex-col justify-between">
-              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400">
-                加權指數 (^TWII)
+              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 flex items-center justify-between">
+                <span>加權指數 (^TWII)</span>
+                <span className="text-[9px] sm:text-[10px] text-blue-400 font-mono">TWSE官方</span>
               </span>
               <div className="mt-1">
                 <div className="text-base sm:text-2xl font-black font-mono tracking-tight text-slate-100">
@@ -317,34 +376,63 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               </div>
             </div>
 
-            {/* KPI 2: 大盤融資維持率 (TWSE BFIJ3U 官方全市場擔保維持率) */}
+            {/* KPI 2: 大盤成交金額 (TWSE FMTQIK 官方日交易金額) */}
             <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg sm:rounded-xl p-2.5 sm:p-3 flex flex-col justify-between">
               <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 flex items-center justify-between">
-                <span>大盤擔保維持率</span>
-                <span className="text-[9px] sm:text-[10px] text-emerald-400 font-mono">TWSE官方結算</span>
+                <span>大盤成交金額</span>
+                <span className="text-[9px] sm:text-[10px] text-emerald-400 font-mono">TWSE FMTQIK</span>
               </span>
               <div className="mt-1">
-                <div className={`text-base sm:text-2xl font-black font-mono tracking-tight ${
-                  data.currentMaintenanceRatio < 130
-                    ? 'text-rose-400'
-                    : data.currentMaintenanceRatio < 140
-                    ? 'text-amber-400'
-                    : data.currentMaintenanceRatio > 170
-                    ? 'text-purple-400'
-                    : 'text-emerald-400'
-                }`}>
-                  {data.currentMaintenanceRatio.toFixed(2)}%
+                <div className="text-base sm:text-2xl font-black font-mono tracking-tight text-slate-100">
+                  {data.currentTurnoverYi.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
+                  <span className="text-[10px] sm:text-xs font-normal text-slate-400 ml-1">億</span>
                 </div>
                 <div className={`text-[10px] sm:text-xs font-bold font-mono flex items-center gap-1 mt-0.5 ${
-                  data.ratioChange >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                  data.turnoverChangeYi >= 0 ? 'text-rose-400' : 'text-emerald-400'
                 }`}>
-                  <span>前日比：</span>
-                  <span>{data.ratioChange >= 0 ? `+${data.ratioChange}%` : `${data.ratioChange}%`}</span>
+                  <span>日增減：</span>
+                  <span>{data.turnoverChangeYi >= 0 ? `+${data.turnoverChangeYi.toLocaleString()}億` : `${data.turnoverChangeYi.toLocaleString()}億`}</span>
+                </div>
+                <div className="text-[9px] font-mono text-slate-500 mt-1 pt-1 border-t border-slate-800/60 flex justify-between">
+                  <span>5日均量</span>
+                  <span>{data.avg5dTurnoverYi.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} 億</span>
                 </div>
               </div>
             </div>
 
-            {/* KPI 3: 微台散戶多空比 (TAIFEX 官方微型臺指 TMF 真實數據) */}
+            {/* KPI 3: 台幣兌美元匯率 (USD/TWD) */}
+            <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg sm:rounded-xl p-2.5 sm:p-3 flex flex-col justify-between">
+              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 flex items-center justify-between">
+                <span className="flex items-center gap-1">
+                  <DollarSign size={11} className="text-amber-400" />
+                  <span>台幣兌美元匯率</span>
+                </span>
+                <span className="text-[9px] sm:text-[10px] text-amber-400 font-mono">USD/TWD</span>
+              </span>
+              <div className="mt-1">
+                <div className="text-base sm:text-2xl font-black font-mono tracking-tight text-slate-100 flex items-baseline gap-1.5">
+                  <span>{data.currentUsdTwd > 0 ? data.currentUsdTwd.toFixed(3) : '--'}</span>
+                  <span className={`text-[10px] font-sans font-bold ${
+                    data.usdTwdChange >= 0 ? 'text-amber-400' : 'text-emerald-400'
+                  }`}>
+                    {data.usdTwdChange > 0 ? '台幣貶' : data.usdTwdChange < 0 ? '台幣升' : '持平'}
+                  </span>
+                </div>
+                <div className={`text-[10px] sm:text-xs font-bold font-mono flex items-center gap-1 mt-0.5 ${
+                  data.usdTwdChange >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                }`}>
+                  {data.usdTwdChange >= 0 ? <TrendingUp size={11} /> : <TrendingDown size={11} />}
+                  <span>{data.usdTwdChange >= 0 ? `+${data.usdTwdChange.toFixed(3)}` : data.usdTwdChange.toFixed(3)}</span>
+                  <span>({data.usdTwdChangePct >= 0 ? `+${data.usdTwdChangePct}%` : `${data.usdTwdChangePct}%`})</span>
+                </div>
+                <div className="text-[9px] font-mono text-slate-500 mt-1 pt-1 border-t border-slate-800/60 flex justify-between">
+                  <span>即期參考價</span>
+                  <span>{data.usdTwdLatestDate}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* KPI 4: 微台散戶多空比 (TAIFEX 官方微型臺指 TMF 真實數據) */}
             <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg sm:rounded-xl p-2.5 sm:p-3 flex flex-col justify-between">
               <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 flex items-center justify-between">
                 <span className="flex items-center gap-1">
@@ -382,104 +470,50 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                 )}
               </div>
             </div>
-
-            {/* KPI 4: 全市場融資餘額 (TWSE 官方實時統計) */}
-            <div className="bg-slate-950/70 border border-slate-800/90 rounded-lg sm:rounded-xl p-2.5 sm:p-3 flex flex-col justify-between">
-              <span className="text-[10px] sm:text-[11px] font-medium text-slate-400 flex items-center justify-between">
-                <span className="flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  <span>全市場融資餘額</span>
-                </span>
-                <span className="text-[9px] sm:text-[10px] text-emerald-400 font-mono">TWSE官方</span>
-              </span>
-              <div className="mt-1">
-                <div className="text-base sm:text-2xl font-black font-mono tracking-tight text-slate-100">
-                  {data.currentMarginBalance.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
-                  <span className="text-[10px] sm:text-xs font-normal text-slate-400 ml-1">億</span>
-                </div>
-                <div className={`text-[10px] sm:text-xs font-bold font-mono flex items-center gap-1 mt-0.5 ${
-                  data.marginBalanceChange >= 0 ? 'text-rose-400' : 'text-emerald-400'
-                }`}>
-                  <span>日增減：</span>
-                  <span>{data.marginBalanceChange >= 0 ? `+${data.marginBalanceChange}億` : `${data.marginBalanceChange}億`}</span>
-                </div>
-                {data.marginStats && (
-                  <div className="text-[9px] font-mono text-slate-500 mt-1 pt-1 border-t border-slate-800/60 flex justify-between">
-                    <span>買 {data.marginStats.buyYi}億</span>
-                    <span>賣 {data.marginStats.sellYi}億</span>
-                  </div>
-                )}
-              </div>
-            </div>
           </div>
         )}
       </div>
 
-      {/* 2. 臺灣證券交易所 (TWSE BFIJ3U) 官方真實信用違約與處分統計 */}
-      {data && data.officialTwseDetails && (
-        <div className="bg-slate-900/90 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 shadow-lg">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2 flex flex-col">
-              <span className="text-slate-400 text-[10px]">低於130%警戒戶數</span>
-              <span className="text-amber-400 font-bold text-xs sm:text-sm mt-0.5">
-                {data.officialTwseDetails.belowAccNum.toLocaleString()} 戶
-              </span>
-            </div>
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2 flex flex-col">
-              <span className="text-slate-400 text-[10px]">融資追繳戶數 (金額)</span>
-              <span className="text-amber-300 font-bold text-xs sm:text-sm mt-0.5">
-                {data.officialTwseDetails.callAccNum.toLocaleString()} 戶
-                <span className="text-[10px] text-slate-400 font-normal ml-1">({data.officialTwseDetails.callAmtYi}億)</span>
-              </span>
-            </div>
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2 flex flex-col">
-              <span className="text-slate-400 text-[10px]">斷頭強制處分戶數</span>
-              <span className="text-rose-400 font-bold text-xs sm:text-sm mt-0.5">
-                {data.officialTwseDetails.exeAccNum.toLocaleString()} 戶
-                <span className="text-[10px] text-slate-400 font-normal ml-1">({data.officialTwseDetails.exeAmtYi}億)</span>
-              </span>
-            </div>
-            <div className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2 flex flex-col">
-              <span className="text-slate-400 text-[10px]">信用成交總金額</span>
-              <span className="text-blue-300 font-bold text-xs sm:text-sm mt-0.5">
-                {data.officialTwseDetails.crdAmtYi.toLocaleString()} 億元
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 3. Dual-Axis Interactive Chart Section (台灣加權指數 vs 大盤融資維持率) */}
+      {/* 2. 台灣加權指數日 K 線圖 & 官方交易金額 (億元) */}
       <div
-        ref={marginSectionRef}
+        ref={taiexSectionRef}
         className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5"
       >
         {/* Top Chart Controls & Timeframe Selector */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/60 pb-2">
-          <div className="flex items-center justify-between w-full sm:w-auto">
+          <div className="flex items-center justify-between w-full sm:w-auto gap-2">
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-              <Layers size={15} className="text-blue-400 shrink-0" />
+              <CandlestickChart size={15} className="text-rose-400 shrink-0" />
               <h3 className="text-xs sm:text-sm lg:text-base font-extrabold text-slate-100 tracking-tight">
-                加權指數 & 大盤融資維持率
+                加權指數日 K 線圖 & 交易金額
               </h3>
               <span className="text-[9px] sm:text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                TWSE官方擔保維持率 (BFIJ3U直連)
+                TWSE 官方交易額 (億元)
               </span>
             </div>
 
-            {/* Mobile Fast Jump to Retail Chart */}
-            <button
-              onClick={() => retailSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
-              className="sm:hidden text-[10px] font-semibold text-purple-300 bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
-            >
-              <span>散戶多空比</span>
-              <ArrowDown size={11} />
-            </button>
+            {/* Mobile Fast Jump to FX / Retail Charts */}
+            <div className="sm:hidden flex items-center gap-1 shrink-0">
+              <button
+                onClick={() => fxSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                className="text-[10px] font-semibold text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 px-1.5 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
+              >
+                <span>匯率K線</span>
+                <ArrowDown size={10} />
+              </button>
+              <button
+                onClick={() => retailSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                className="text-[10px] font-semibold text-purple-300 bg-purple-500/15 hover:bg-purple-500/25 border border-purple-500/30 px-1.5 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
+              >
+                <span>散戶比</span>
+                <ArrowDown size={10} />
+              </button>
+            </div>
           </div>
 
           {/* Timeframe Buttons */}
           <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 self-start sm:self-auto shadow-inner">
-            {(['1mo', '3mo', '6mo', '1y', '2y'] as TimeRange[]).map(r => (
+            {(['1mo', '3mo', '6mo', '1y', '2y'] as TimeRange[]).map((r) => (
               <button
                 key={r}
                 onClick={() => setTimeRange(r)}
@@ -498,314 +532,523 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
         {/* Legend: Horizontal scrollable strip on mobile */}
         <div className="flex items-center gap-3 sm:gap-4 text-[10px] sm:text-xs overflow-x-auto no-scrollbar bg-slate-950/70 border border-slate-800/80 px-2.5 py-1 sm:py-1.5 rounded-lg whitespace-nowrap">
           <div className="flex items-center gap-1 shrink-0">
-            <span className="w-3 h-0.5 bg-blue-400 rounded-full inline-block" />
-            <span className="text-slate-300 font-medium">加權指數 [左]</span>
+            <span className="w-2 h-2.5 bg-rose-500 rounded-xs inline-block" />
+            <span className="text-slate-300 font-medium">紅K 上漲</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="w-2 h-2.5 bg-emerald-500 rounded-xs inline-block" />
+            <span className="text-slate-300 font-medium">綠K 下跌</span>
           </div>
           <div className="flex items-center gap-1 shrink-0">
             <span className="w-3 h-0.5 bg-amber-400 rounded-full inline-block" />
-            <span className="text-slate-300 font-medium">融資維持率 [右]</span>
+            <span className="text-amber-300 font-medium">MA5</span>
           </div>
-          <div className="flex items-center gap-1 text-rose-400 shrink-0">
-            <span className="w-2.5 border-b border-dashed border-rose-500 inline-block" />
-            <span>130% 斷頭</span>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="w-3 h-0.5 bg-sky-400 rounded-full inline-block" />
+            <span className="text-sky-300 font-medium">MA20</span>
           </div>
-          <div className="flex items-center gap-1 text-amber-400 shrink-0">
-            <span className="w-2.5 border-b border-dashed border-amber-500 inline-block" />
-            <span>140% 追繳</span>
-          </div>
-          <div className="flex items-center gap-1 text-purple-400 shrink-0">
-            <span className="w-2.5 border-b border-dashed border-purple-500 inline-block" />
-            <span>170% 過熱</span>
+          <div className="flex items-center gap-1 shrink-0 text-slate-400 ml-auto">
+            <span>下欄柱狀：每日大盤成交金額 (億元)</span>
           </div>
         </div>
 
-        {/* Active Inspection Crosshair Inspector Banner (Streamlined Compact HUD) */}
-        {activePoint && (
+        {/* Active Inspection Crosshair Inspector Banner */}
+        {activeTaiexPoint && (
           <div className="bg-slate-950 border border-slate-800/90 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-1.5 flex-wrap text-[11px] sm:text-xs shadow-xs">
             <div className="flex items-center gap-1 text-slate-300 shrink-0">
               <Calendar size={11} className="text-slate-400" />
-              <span className="font-mono font-bold text-slate-200">{activePoint.date}</span>
+              <span className="font-mono font-bold text-slate-200">{activeTaiexPoint.date}</span>
             </div>
-            <div className="flex items-center gap-2 sm:gap-4 flex-wrap">
+            <div className="flex items-center gap-2 sm:gap-3.5 flex-wrap font-mono">
               <div>
-                <span className="text-slate-400 mr-1">加權:</span>
-                <span className="font-mono font-bold text-blue-400">
-                  {activePoint.taiexClose.toLocaleString()}
+                <span className="text-slate-500 mr-0.5 font-sans">開</span>
+                <span className="text-slate-200">{activeTaiexPoint.taiexOpen.toLocaleString()}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 mr-0.5 font-sans">高</span>
+                <span className="text-rose-300">{activeTaiexPoint.taiexHigh.toLocaleString()}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 mr-0.5 font-sans">低</span>
+                <span className="text-emerald-300">{activeTaiexPoint.taiexLow.toLocaleString()}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 mr-0.5 font-sans">收</span>
+                <span className={`font-bold ${activeTaiexPoint.taiexChange >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  {activeTaiexPoint.taiexClose.toLocaleString()}
                 </span>
-                <span className={`font-mono text-[10px] ml-1 ${activePoint.taiexChange >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
-                  ({activePoint.taiexChange >= 0 ? `+${activePoint.taiexChange}` : activePoint.taiexChange})
+                <span className={`text-[10px] ml-1 ${activeTaiexPoint.taiexChange >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  ({activeTaiexPoint.taiexChange >= 0 ? `+${activeTaiexPoint.taiexChange}` : activeTaiexPoint.taiexChange} / {activeTaiexPoint.taiexChangePct >= 0 ? `+${activeTaiexPoint.taiexChangePct}%` : `${activeTaiexPoint.taiexChangePct}%`})
                 </span>
               </div>
               <div>
-                <span className="text-slate-400 mr-1">維持率:</span>
-                <span className={`font-mono font-bold ${
-                  activePoint.marginMaintenanceRatio < 130
-                    ? 'text-rose-400'
-                    : activePoint.marginMaintenanceRatio < 140
-                    ? 'text-amber-400'
-                    : activePoint.marginMaintenanceRatio > 170
-                    ? 'text-purple-400'
-                    : 'text-amber-300'
-                }`}>
-                  {activePoint.marginMaintenanceRatio.toFixed(2)}%
+                <span className="text-slate-400 mr-1 font-sans">成交額:</span>
+                <span className="font-bold text-amber-300">
+                  {activeTaiexPoint.taiexTurnoverYi > 0 ? `${activeTaiexPoint.taiexTurnoverYi.toLocaleString()}億` : '盤中待結算'}
                 </span>
-              </div>
-              <div className="hidden xs:block">
-                <span className="text-slate-400 mr-1">融資:</span>
-                <span className="font-mono text-slate-200">{activePoint.marginBalance.toFixed(1)}億</span>
               </div>
             </div>
           </div>
         )}
 
-        {/* Dual-Axis SVG Chart: Maintenance Ratio (Height optimized for mobile) */}
+        {/* Dual-Pane Candlestick + Turnover SVG Chart */}
         <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0.5 select-none">
           {isLoading ? (
-            <div className="h-52 sm:h-72 lg:h-88 flex flex-col items-center justify-center gap-2 text-slate-400">
+            <div className="h-64 sm:h-80 lg:h-96 flex flex-col items-center justify-center gap-2 text-slate-400">
               <RefreshCw size={20} className="animate-spin text-blue-500" />
-              <span className="text-xs">載入加權指數與維持率中...</span>
+              <span className="text-xs">載入加權指數 K線與交易金額中...</span>
             </div>
           ) : error ? (
-            <div className="h-52 sm:h-72 lg:h-88 flex flex-col items-center justify-center gap-2 text-rose-400 p-4 text-center">
+            <div className="h-64 sm:h-80 lg:h-96 flex flex-col items-center justify-center gap-2 text-rose-400 p-4 text-center">
               <AlertTriangle size={20} />
               <span className="text-xs">{error}</span>
             </div>
-          ) : chartMetrics && data && data.series.length > 1 ? (
+          ) : taiexChartMetrics && data && data.series.length > 1 ? (
             <div className="w-full">
               <svg
-                ref={chartSvgRef}
-                viewBox="0 0 900 340"
-                className="w-full h-56 sm:h-72 lg:h-88 touch-none select-none cursor-crosshair"
+                ref={taiexChartSvgRef}
+                viewBox="0 0 900 380"
+                className="w-full h-64 sm:h-80 lg:h-96 touch-none select-none cursor-crosshair"
                 onPointerDown={(e) => {
                   try {
                     e.currentTarget.setPointerCapture(e.pointerId);
                   } catch (_) {}
-                  handlePointerMove(e);
+                  handleTaiexPointerMove(e);
                 }}
-                onPointerMove={handlePointerMove}
+                onPointerMove={handleTaiexPointerMove}
                 onPointerUp={(e) => {
                   try {
                     e.currentTarget.releasePointerCapture(e.pointerId);
                   } catch (_) {}
                 }}
-                onPointerLeave={handlePointerLeave}
-                onPointerCancel={handlePointerLeave}
+                onPointerLeave={handleTaiexPointerLeave}
+                onPointerCancel={handleTaiexPointerLeave}
               >
-                <defs>
-                  <linearGradient id="taiexGradient" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.25" />
-                    <stop offset="100%" stopColor="#3b82f6" stopOpacity="0.01" />
-                  </linearGradient>
-                  <linearGradient id="dangerZoneGradient" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#f43f5e" stopOpacity="0.18" />
-                    <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.02" />
-                  </linearGradient>
-                  <filter id="amberGlow" x="-10%" y="-10%" width="120%" height="120%">
-                    <feDropShadow dx="0" dy="0" stdDeviation="1.5" floodColor="#f59e0b" floodOpacity="0.55" />
-                  </filter>
-                </defs>
-
                 {(() => {
-                  const { count, yTaiexMin, yTaiexMax, yRatioMin, yRatioMax } = chartMetrics;
+                  const { count, yPriceMin, yPriceMax, yTurnoverMax } = taiexChartMetrics;
                   const series = data.series;
-                  const pLeft = 56;
-                  const pRight = 48;
-                  const pTop = 24;
-                  const pBottom = 28;
-                  const svgW = 900;
-                  const svgH = 340;
-                  const plotW = svgW - pLeft - pRight;
-                  const plotH = svgH - pTop - pBottom;
+                  const pLeft = 58;
+                  const pRight = 18;
+                  const pTop = 20;
+                  const priceBottom = 248;
+                  const priceH = priceBottom - pTop;
+                  const volTop = 264;
+                  const volBottom = 352;
+                  const volH = volBottom - volTop;
+                  const plotW = 900 - pLeft - pRight;
 
-                  const getX = (idx: number) => pLeft + (idx / (count - 1)) * plotW;
-                  const getYTaiex = (val: number) => {
-                    const ratio = (val - yTaiexMin) / (yTaiexMax - yTaiexMin || 1);
-                    return pTop + plotH - ratio * plotH;
+                  const stepW = plotW / count;
+                  const getX = (idx: number) => pLeft + idx * stepW + stepW / 2;
+                  const getYPrice = (val: number) => {
+                    const ratio = (val - yPriceMin) / (yPriceMax - yPriceMin || 1);
+                    return pTop + priceH - ratio * priceH;
                   };
-                  const getYRatio = (val: number) => {
-                    const ratio = (val - yRatioMin) / (yRatioMax - yRatioMin || 1);
-                    return pTop + plotH - ratio * plotH;
+                  const getYVol = (val: number) => {
+                    const ratio = Math.min(1, Math.max(0, val / (yTurnoverMax || 1)));
+                    return volBottom - ratio * volH;
                   };
 
-                  let taiexLineD = '';
-                  let taiexAreaD = '';
-                  let ratioLineD = '';
+                  const candleW = Math.max(1.5, Math.min(10, stepW * 0.66));
 
+                  let ma5D = '';
+                  let ma20D = '';
                   series.forEach((pt, i) => {
                     const x = getX(i);
-                    const yT = getYTaiex(pt.taiexClose);
-                    const yR = getYRatio(pt.marginMaintenanceRatio);
-
-                    if (i === 0) {
-                      taiexLineD = `M ${x.toFixed(1)} ${yT.toFixed(1)}`;
-                      taiexAreaD = `M ${x.toFixed(1)} ${pTop + plotH} L ${x.toFixed(1)} ${yT.toFixed(1)}`;
-                      ratioLineD = `M ${x.toFixed(1)} ${yR.toFixed(1)}`;
-                    } else {
-                      taiexLineD += ` L ${x.toFixed(1)} ${yT.toFixed(1)}`;
-                      taiexAreaD += ` L ${x.toFixed(1)} ${yT.toFixed(1)}`;
-                      ratioLineD += ` L ${x.toFixed(1)} ${yR.toFixed(1)}`;
-                    }
+                    const y5 = getYPrice(pt.taiexMa5 ?? pt.taiexClose);
+                    const y20 = getYPrice(pt.taiexMa20 ?? pt.taiexClose);
+                    ma5D += i === 0 ? `M ${x.toFixed(1)} ${y5.toFixed(1)}` : ` L ${x.toFixed(1)} ${y5.toFixed(1)}`;
+                    ma20D += i === 0 ? `M ${x.toFixed(1)} ${y20.toFixed(1)}` : ` L ${x.toFixed(1)} ${y20.toFixed(1)}`;
                   });
 
-                  taiexAreaD += ` L ${pLeft + plotW} ${pTop + plotH} Z`;
-
-                  const y130 = getYRatio(130);
-                  const y140 = getYRatio(140);
-                  const y160 = getYRatio(160);
-                  const y170 = getYRatio(170);
-
-                  const horizontalGrids = [0.25, 0.5, 0.75].map(ratio => {
-                    const y = pTop + plotH * (1 - ratio);
-                    const valTaiex = yTaiexMin + (yTaiexMax - yTaiexMin) * ratio;
-                    const valRatio = yRatioMin + (yRatioMax - yRatioMin) * ratio;
-                    return { y, valTaiex, valRatio };
-                  });
-
-                  const xTicks = [0, 0.25, 0.5, 0.75, 1].map(r => {
+                  const priceGridRatios = [0, 0.25, 0.5, 0.75, 1];
+                  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => {
                     const idx = Math.min(count - 1, Math.round(r * (count - 1)));
                     return { x: getX(idx), date: series[idx].date };
                   });
 
-                  const curIdx = activeIndex !== null ? activeIndex : count - 1;
+                  const curIdx = taiexHoverIndex !== null ? taiexHoverIndex : count - 1;
                   const activeX = getX(curIdx);
-                  const activeYTaiex = getYTaiex(series[curIdx].taiexClose);
-                  const activeYRatio = getYRatio(series[curIdx].marginMaintenanceRatio);
-
+                  const activeCloseY = getYPrice(series[curIdx].taiexClose);
 
                   return (
                     <g>
-                      {y130 < pTop + plotH && (
-                        <rect
-                          x={pLeft}
-                          y={y130}
-                          width={plotW}
-                          height={Math.max(0, pTop + plotH - y130)}
-                          fill="url(#dangerZoneGradient)"
-                        />
-                      )}
+                      {/* Price Horizontal Gridlines & Left Y-Axis */}
+                      {priceGridRatios.map((r, i) => {
+                        const y = pTop + priceH * (1 - r);
+                        const val = yPriceMin + (yPriceMax - yPriceMin) * r;
+                        return (
+                          <g key={i}>
+                            <line
+                              x1={pLeft}
+                              y1={y}
+                              x2={pLeft + plotW}
+                              y2={y}
+                              stroke="#1e293b"
+                              strokeWidth="1"
+                              strokeDasharray={r === 0 ? 'none' : '4 4'}
+                            />
+                            <text
+                              x={pLeft - 6}
+                              y={y + 3}
+                              textAnchor="end"
+                              fill="#94a3b8"
+                              fontSize="8.5"
+                              fontFamily="monospace"
+                            >
+                              {Math.round(val).toLocaleString()}
+                            </text>
+                          </g>
+                        );
+                      })}
 
-                      {horizontalGrids.map((g, i) => (
-                        <g key={i}>
-                          <line
-                            x1={pLeft}
-                            y1={g.y}
-                            x2={pLeft + plotW}
-                            y2={g.y}
-                            stroke="#1e293b"
-                            strokeWidth="1"
-                            strokeDasharray="4 4"
-                          />
-                        </g>
-                      ))}
+                      {/* Moving Averages */}
+                      <path d={ma20D} fill="none" stroke="#38bdf8" strokeWidth="1.4" opacity="0.85" />
+                      <path d={ma5D} fill="none" stroke="#f59e0b" strokeWidth="1.4" opacity="0.9" />
 
-                      {/* 130% Alert Line */}
-                      {y130 >= pTop && y130 <= pTop + plotH && (
-                        <g>
-                          <line
-                            x1={pLeft}
-                            y1={y130}
-                            x2={pLeft + plotW}
-                            y2={y130}
-                            stroke="#f43f5e"
-                            strokeWidth="1.2"
-                            strokeDasharray="5 3"
-                            opacity="0.9"
-                          />
-                          <text x={pLeft + 6} y={y130 - 4} fill="#f43f5e" fontSize="9" fontWeight="bold" fontFamily="monospace">
-                            130% 斷頭警戒線
-                          </text>
-                        </g>
-                      )}
+                      {/* Candlesticks */}
+                      {series.map((pt, i) => {
+                        const cx = getX(i);
+                        const isUp = pt.taiexClose >= pt.taiexOpen;
+                        const color = isUp ? '#f43f5e' : '#10b981';
+                        const yHigh = getYPrice(pt.taiexHigh || pt.taiexClose);
+                        const yLow = getYPrice(pt.taiexLow || pt.taiexClose);
+                        const yOpen = getYPrice(pt.taiexOpen || pt.taiexClose);
+                        const yClose = getYPrice(pt.taiexClose);
+                        const bodyTop = Math.min(yOpen, yClose);
+                        const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
+                        const isFocused = i === curIdx;
 
-                      {/* 140% Warning Line */}
-                      {y140 >= pTop && y140 <= pTop + plotH && (
-                        <g>
-                          <line
-                            x1={pLeft}
-                            y1={y140}
-                            x2={pLeft + plotW}
-                            y2={y140}
-                            stroke="#f59e0b"
-                            strokeWidth="1"
-                            strokeDasharray="4 4"
-                            opacity="0.85"
-                          />
-                          <text x={pLeft + 6} y={y140 - 4} fill="#f59e0b" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
-                            140% 追繳警戒線
-                          </text>
-                        </g>
-                      )}
+                        return (
+                          <g key={pt.date} opacity={taiexHoverIndex === null || isFocused ? 1 : 0.88}>
+                            <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth={isFocused ? '1.6' : '1'} />
+                            <rect
+                              x={cx - candleW / 2}
+                              y={bodyTop}
+                              width={candleW}
+                              height={bodyH}
+                              fill={color}
+                              stroke={isFocused ? '#ffffff' : 'none'}
+                              strokeWidth={isFocused ? '0.8' : '0'}
+                              rx="0.6"
+                            />
+                          </g>
+                        );
+                      })}
 
-                      {/* 160% Benchmark line */}
-                      {y160 >= pTop && y160 <= pTop + plotH && (
-                        <line
-                          x1={pLeft}
-                          y1={y160}
-                          x2={pLeft + plotW}
-                          y2={y160}
-                          stroke="#38bdf8"
-                          strokeWidth="1"
-                          strokeDasharray="2 4"
-                          opacity="0.5"
-                        />
-                      )}
+                      {/* Lower Pane: Turnover Separator & Grid */}
+                      <line x1={pLeft} y1={volTop - 6} x2={pLeft + plotW} y2={volTop - 6} stroke="#334155" strokeWidth="1" />
+                      <line x1={pLeft} y1={volTop + volH / 2} x2={pLeft + plotW} y2={volTop + volH / 2} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
+                      <line x1={pLeft} y1={volBottom} x2={pLeft + plotW} y2={volBottom} stroke="#334155" strokeWidth="1" />
 
-                      {/* 170% Overheated line */}
-                      {y170 >= pTop && y170 <= pTop + plotH && (
-                        <g>
-                          <line
-                            x1={pLeft}
-                            y1={y170}
-                            x2={pLeft + plotW}
-                            y2={y170}
-                            stroke="#c084fc"
-                            strokeWidth="1"
-                            strokeDasharray="4 4"
-                            opacity="0.85"
-                          />
-                          <text x={pLeft + 6} y={y170 - 4} fill="#c084fc" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
-                            170% 過熱超買線
-                          </text>
-                        </g>
-                      )}
-
-                      {/* Left Y-axis labels: TAIEX */}
-                      <text x={pLeft - 6} y={pTop + 4} textAnchor="end" fill="#3b82f6" fontSize="9" fontWeight="bold" fontFamily="monospace">
-                        {yTaiexMax.toLocaleString()}
+                      <text x={pLeft - 6} y={volTop + 6} textAnchor="end" fill="#fbbf24" fontSize="8" fontFamily="monospace">
+                        {yTurnoverMax.toLocaleString()}億
                       </text>
-                      {horizontalGrids.map((g, i) => (
-                        <text key={i} x={pLeft - 6} y={g.y + 3} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">
-                          {Math.round(g.valTaiex).toLocaleString()}
-                        </text>
-                      ))}
-                      <text x={pLeft - 6} y={pTop + plotH} textAnchor="end" fill="#3b82f6" fontSize="9" fontWeight="bold" fontFamily="monospace">
-                        {yTaiexMin.toLocaleString()}
+                      <text x={pLeft - 6} y={volBottom} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">
+                        0
+                      </text>
+                      <text x={pLeft + 4} y={volTop + 7} fill="#94a3b8" fontSize="8" fontWeight="bold" fontFamily="sans-serif">
+                        成交金額 (億元)
                       </text>
 
-                      {/* Right Y-axis labels: Ratio % */}
-                      <text x={pLeft + plotW + 6} y={pTop + 4} textAnchor="start" fill="#fbbf24" fontSize="9" fontWeight="bold" fontFamily="monospace">
-                        {yRatioMax}%
-                      </text>
-                      {horizontalGrids.map((g, i) => (
-                        <text key={i} x={pLeft + plotW + 6} y={g.y + 3} textAnchor="start" fill="#64748b" fontSize="8" fontFamily="monospace">
-                          {g.valRatio.toFixed(0)}%
-                        </text>
-                      ))}
-                      <text x={pLeft + plotW + 6} y={pTop + plotH} textAnchor="start" fill="#fbbf24" fontSize="9" fontWeight="bold" fontFamily="monospace">
-                        {yRatioMin}%
-                      </text>
-
-                      {/* Path 1: TAIEX Area & Line (Blue) */}
-                      <path d={taiexAreaD} fill="url(#taiexGradient)" />
-                      <path d={taiexLineD} fill="none" stroke="#3b82f6" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-
-                      {/* Path 2: Margin Ratio Line (Amber with subtle glow) */}
-                      <path d={ratioLineD} fill="none" stroke="#fbbf24" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" filter="url(#amberGlow)" />
-
-                      {/* X-axis baseline */}
-                      <line x1={pLeft} y1={pTop + plotH} x2={pLeft + plotW} y2={pTop + plotH} stroke="#334155" strokeWidth="1" />
+                      {/* Turnover Bars */}
+                      {series.map((pt, i) => {
+                        if (!pt.taiexTurnoverYi || pt.taiexTurnoverYi <= 0) return null;
+                        const cx = getX(i);
+                        const isUp = pt.taiexClose >= pt.taiexOpen;
+                        const color = isUp ? '#f43f5e' : '#10b981';
+                        const yBar = getYVol(pt.taiexTurnoverYi);
+                        const hBar = Math.max(1.5, volBottom - yBar);
+                        const isFocused = i === curIdx;
+                        return (
+                          <rect
+                            key={pt.date}
+                            x={cx - candleW / 2}
+                            y={yBar}
+                            width={candleW}
+                            height={hBar}
+                            fill={color}
+                            fillOpacity={isFocused ? 1 : 0.72}
+                            stroke={isFocused ? '#ffffff' : 'none'}
+                            strokeWidth={isFocused ? '0.6' : '0'}
+                            rx="0.6"
+                          />
+                        );
+                      })}
 
                       {/* X-axis date labels */}
+                      {xTicks.map((t, i) => (
+                        <text
+                          key={i}
+                          x={t.x}
+                          y={volBottom + 15}
+                          textAnchor={i === 0 ? 'start' : i === xTicks.length - 1 ? 'end' : 'middle'}
+                          fill="#64748b"
+                          fontSize="8.5"
+                          fontFamily="monospace"
+                        >
+                          {t.date.slice(5)}
+                        </text>
+                      ))}
+
+                      {/* Crosshair */}
+                      <line
+                        x1={activeX}
+                        y1={pTop}
+                        x2={activeX}
+                        y2={volBottom}
+                        stroke="#94a3b8"
+                        strokeWidth="1.1"
+                        strokeDasharray="3 3"
+                        opacity="0.85"
+                      />
+                      <line
+                        x1={pLeft}
+                        y1={activeCloseY}
+                        x2={pLeft + plotW}
+                        y2={activeCloseY}
+                        stroke="#64748b"
+                        strokeWidth="0.9"
+                        strokeDasharray="2 3"
+                        opacity="0.65"
+                      />
+
+                      {/* Floating In-Chart Tooltip Capsule */}
+                      <g transform={`translate(${Math.max(pLeft + 88, Math.min(pLeft + plotW - 88, activeX))}, ${pTop + 12})`}>
+                        <rect x="-86" y="-11" width="172" height="22" rx="5" fill="#020617" fillOpacity="0.95" stroke="#334155" strokeWidth="1" />
+                        <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.8" fontWeight="bold" fontFamily="monospace">
+                          {series[curIdx].date.slice(5)} · {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].taiexTurnoverYi > 0 ? `${series[curIdx].taiexTurnoverYi}億` : '--'}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })()}
+              </svg>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* 3. 台幣兌美元匯率 (USD/TWD) 日 K 線圖 */}
+      <div
+        ref={fxSectionRef}
+        className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5"
+      >
+        {/* Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/60 pb-2">
+          <div className="flex items-center justify-between w-full sm:w-auto">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+              <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center justify-center shrink-0">
+                <DollarSign size={15} />
+              </div>
+              <h3 className="text-xs sm:text-sm lg:text-base font-extrabold text-slate-100 tracking-tight">
+                台幣兌美元匯率 (USD/TWD) K線圖
+              </h3>
+              <span className="text-[9px] sm:text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                Yahoo 即期匯率日K (TWD=X)
+              </span>
+            </div>
+
+            {/* Mobile Fast Jump back to TAIEX Chart */}
+            <button
+              onClick={() => taiexSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+              className="sm:hidden text-[10px] font-semibold text-blue-300 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
+            >
+              <span>大盤K線</span>
+              <ArrowUp size={11} />
+            </button>
+          </div>
+        </div>
+
+        {/* Legend */}
+        <div className="flex items-center gap-3 sm:gap-4 text-[10px] sm:text-xs overflow-x-auto no-scrollbar bg-slate-950/70 border border-slate-800/80 px-2.5 py-1 sm:py-1.5 rounded-lg whitespace-nowrap">
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="w-2 h-2.5 bg-rose-500 rounded-xs inline-block" />
+            <span className="text-slate-300 font-medium">紅K 台幣貶 (美元升)</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="w-2 h-2.5 bg-emerald-500 rounded-xs inline-block" />
+            <span className="text-slate-300 font-medium">綠K 台幣升 (美元貶)</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="w-3 h-0.5 bg-amber-400 rounded-full inline-block" />
+            <span className="text-amber-300 font-medium">MA5</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="w-3 h-0.5 bg-sky-400 rounded-full inline-block" />
+            <span className="text-sky-300 font-medium">MA20</span>
+          </div>
+        </div>
+
+        {/* Active Inspection HUD */}
+        {activeFxPoint && (
+          <div className="bg-slate-950 border border-slate-800/90 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-1.5 flex-wrap text-[11px] sm:text-xs shadow-xs">
+            <div className="flex items-center gap-1 text-slate-300 shrink-0">
+              <Calendar size={11} className="text-slate-400" />
+              <span className="font-mono font-bold text-slate-200">{activeFxPoint.date}</span>
+            </div>
+            <div className="flex items-center gap-2 sm:gap-3.5 flex-wrap font-mono">
+              <div>
+                <span className="text-slate-500 mr-0.5 font-sans">開</span>
+                <span className="text-slate-200">{activeFxPoint.open.toFixed(3)}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 mr-0.5 font-sans">高</span>
+                <span className="text-rose-300">{activeFxPoint.high.toFixed(3)}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 mr-0.5 font-sans">低</span>
+                <span className="text-emerald-300">{activeFxPoint.low.toFixed(3)}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 mr-0.5 font-sans">收</span>
+                <span className={`font-bold ${activeFxPoint.change >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  {activeFxPoint.close.toFixed(3)}
+                </span>
+                <span className={`text-[10px] ml-1 ${activeFxPoint.change >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  ({activeFxPoint.change >= 0 ? `+${activeFxPoint.change.toFixed(3)}` : activeFxPoint.change.toFixed(3)} / {activeFxPoint.changePct >= 0 ? `+${activeFxPoint.changePct}%` : `${activeFxPoint.changePct}%`})
+                </span>
+              </div>
+              <div className="hidden md:flex items-center gap-2 text-[10px] text-slate-400">
+                {activeFxPoint.ma5 !== undefined && <span className="text-amber-300">MA5 {activeFxPoint.ma5.toFixed(3)}</span>}
+                {activeFxPoint.ma20 !== undefined && <span className="text-sky-300">MA20 {activeFxPoint.ma20.toFixed(3)}</span>}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* USD/TWD Candlestick SVG Chart */}
+        <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0.5 select-none">
+          {isLoading ? (
+            <div className="h-52 sm:h-68 lg:h-80 flex flex-col items-center justify-center gap-2 text-slate-400">
+              <RefreshCw size={20} className="animate-spin text-amber-500" />
+              <span className="text-xs">載入台幣兌美元匯率 K線中...</span>
+            </div>
+          ) : fxChartMetrics && data && data.usdTwdSeries.length > 1 ? (
+            <div className="w-full">
+              <svg
+                ref={fxChartSvgRef}
+                viewBox="0 0 900 290"
+                className="w-full h-52 sm:h-68 lg:h-80 touch-none select-none cursor-crosshair"
+                onPointerDown={(e) => {
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch (_) {}
+                  handleFxPointerMove(e);
+                }}
+                onPointerMove={handleFxPointerMove}
+                onPointerUp={(e) => {
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch (_) {}
+                }}
+                onPointerLeave={handleFxPointerLeave}
+                onPointerCancel={handleFxPointerLeave}
+              >
+                {(() => {
+                  const { count, yFxMin, yFxMax } = fxChartMetrics;
+                  const fxSeries = data.usdTwdSeries;
+                  const pLeft = 54;
+                  const pRight = 18;
+                  const pTop = 22;
+                  const pBottom = 28;
+                  const plotW = 900 - pLeft - pRight;
+                  const plotH = 290 - pTop - pBottom;
+
+                  const stepW = plotW / count;
+                  const getX = (idx: number) => pLeft + idx * stepW + stepW / 2;
+                  const getYFx = (val: number) => {
+                    const ratio = (val - yFxMin) / (yFxMax - yFxMin || 1);
+                    return pTop + plotH - ratio * plotH;
+                  };
+
+                  const candleW = Math.max(1.5, Math.min(9.5, stepW * 0.66));
+
+                  let ma5D = '';
+                  let ma20D = '';
+                  fxSeries.forEach((pt, i) => {
+                    const x = getX(i);
+                    const y5 = getYFx(pt.ma5 ?? pt.close);
+                    const y20 = getYFx(pt.ma20 ?? pt.close);
+                    ma5D += i === 0 ? `M ${x.toFixed(1)} ${y5.toFixed(1)}` : ` L ${x.toFixed(1)} ${y5.toFixed(1)}`;
+                    ma20D += i === 0 ? `M ${x.toFixed(1)} ${y20.toFixed(1)}` : ` L ${x.toFixed(1)} ${y20.toFixed(1)}`;
+                  });
+
+                  const gridRatios = [0, 0.25, 0.5, 0.75, 1];
+                  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => {
+                    const idx = Math.min(count - 1, Math.round(r * (count - 1)));
+                    return { x: getX(idx), date: fxSeries[idx].date };
+                  });
+
+                  const curIdx = fxHoverIndex !== null ? fxHoverIndex : count - 1;
+                  const activeX = getX(curIdx);
+                  const activeYClose = getYFx(fxSeries[curIdx].close);
+
+                  return (
+                    <g>
+                      {gridRatios.map((r, i) => {
+                        const y = pTop + plotH * (1 - r);
+                        const val = yFxMin + (yFxMax - yFxMin) * r;
+                        return (
+                          <g key={i}>
+                            <line
+                              x1={pLeft}
+                              y1={y}
+                              x2={pLeft + plotW}
+                              y2={y}
+                              stroke="#1e293b"
+                              strokeWidth="1"
+                              strokeDasharray={r === 0 ? 'none' : '4 4'}
+                            />
+                            <text
+                              x={pLeft - 6}
+                              y={y + 3}
+                              textAnchor="end"
+                              fill="#94a3b8"
+                              fontSize="8.5"
+                              fontFamily="monospace"
+                            >
+                              {val.toFixed(2)}
+                            </text>
+                          </g>
+                        );
+                      })}
+
+                      {/* MA20 & MA5 */}
+                      <path d={ma20D} fill="none" stroke="#38bdf8" strokeWidth="1.4" opacity="0.85" />
+                      <path d={ma5D} fill="none" stroke="#f59e0b" strokeWidth="1.4" opacity="0.9" />
+
+                      {/* FX Candlesticks */}
+                      {fxSeries.map((pt, i) => {
+                        const cx = getX(i);
+                        const isUp = pt.close >= pt.open;
+                        const color = isUp ? '#f43f5e' : '#10b981';
+                        const yHigh = getYFx(pt.high);
+                        const yLow = getYFx(pt.low);
+                        const yOpen = getYFx(pt.open);
+                        const yClose = getYFx(pt.close);
+                        const bodyTop = Math.min(yOpen, yClose);
+                        const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
+                        const isFocused = i === curIdx;
+
+                        return (
+                          <g key={pt.date} opacity={fxHoverIndex === null || isFocused ? 1 : 0.88}>
+                            <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth={isFocused ? '1.6' : '1'} />
+                            <rect
+                              x={cx - candleW / 2}
+                              y={bodyTop}
+                              width={candleW}
+                              height={bodyH}
+                              fill={color}
+                              stroke={isFocused ? '#ffffff' : 'none'}
+                              strokeWidth={isFocused ? '0.8' : '0'}
+                              rx="0.6"
+                            />
+                          </g>
+                        );
+                      })}
+
+                      {/* X-axis baseline & labels */}
+                      <line x1={pLeft} y1={pTop + plotH} x2={pLeft + plotW} y2={pTop + plotH} stroke="#334155" strokeWidth="1" />
                       {xTicks.map((t, i) => (
                         <text
                           key={i}
@@ -820,27 +1063,33 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         </text>
                       ))}
 
-                      {/* Active Tracking Crosshair Line */}
+                      {/* Crosshair */}
                       <line
                         x1={activeX}
                         y1={pTop}
                         x2={activeX}
                         y2={pTop + plotH}
                         stroke="#94a3b8"
-                        strokeWidth="1.2"
+                        strokeWidth="1.1"
                         strokeDasharray="3 3"
-                        opacity="0.9"
+                        opacity="0.85"
+                      />
+                      <line
+                        x1={pLeft}
+                        y1={activeYClose}
+                        x2={pLeft + plotW}
+                        y2={activeYClose}
+                        stroke="#64748b"
+                        strokeWidth="0.9"
+                        strokeDasharray="2 3"
+                        opacity="0.65"
                       />
 
-                      {/* Active Dots on Paths */}
-                      <circle cx={activeX} cy={activeYTaiex} r="4" fill="#3b82f6" stroke="#ffffff" strokeWidth="1.8" />
-                      <circle cx={activeX} cy={activeYRatio} r="4.5" fill="#fbbf24" stroke="#ffffff" strokeWidth="2" />
-
-                      {/* Floating In-Chart Tooltip Capsule */}
-                      <g transform={`translate(${Math.max(pLeft + 72, Math.min(pLeft + plotW - 72, activeX))}, ${pTop + 14})`}>
-                        <rect x="-70" y="-12" width="140" height="24" rx="5" fill="#020617" fillOpacity="0.95" stroke="#334155" strokeWidth="1" />
-                        <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="9" fontWeight="bold" fontFamily="monospace">
-                          {series[curIdx].date.slice(5)} · {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].marginMaintenanceRatio.toFixed(2)}%
+                      {/* Floating Capsule Tooltip */}
+                      <g transform={`translate(${Math.max(pLeft + 84, Math.min(pLeft + plotW - 84, activeX))}, ${pTop + 11})`}>
+                        <rect x="-82" y="-10" width="164" height="20" rx="4" fill="#020617" fillOpacity="0.94" stroke="#334155" strokeWidth="0.9" />
+                        <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                          {fxSeries[curIdx].date.slice(5)} · 收 {fxSeries[curIdx].close.toFixed(3)} ({fxSeries[curIdx].change >= 0 ? `+${fxSeries[curIdx].change.toFixed(3)}` : fxSeries[curIdx].change.toFixed(3)})
                         </text>
                       </g>
                     </g>
@@ -848,7 +1097,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                 })()}
               </svg>
             </div>
-          ) : null}
+          ) : (
+            <div className="h-52 sm:h-68 lg:h-80 flex items-center justify-center text-xs text-slate-400">
+              暫無台幣兌美元匯率 K線資料
+            </div>
+          )}
         </div>
       </div>
 
@@ -876,12 +1129,12 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               </div>
             </div>
 
-            {/* Mobile Fast Jump to Margin Chart */}
+            {/* Mobile Fast Jump to TAIEX K-line Chart */}
             <button
-              onClick={() => marginSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+              onClick={() => taiexSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
               className="sm:hidden text-[10px] font-semibold text-blue-300 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
             >
-              <span>維持率走勢</span>
+              <span>大盤K線</span>
               <ArrowUp size={11} />
             </button>
           </div>

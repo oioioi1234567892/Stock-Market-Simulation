@@ -477,7 +477,7 @@ export async function fetchVolumeBreakoutScan(
 }
 
 /**
- * 撈取實際最新台灣加權指數 (^TWII) 與全市場大盤融資維持率數據及槓桿風險評估
+ * 撈取實際最新台灣加權指數 (^TWII) K線與官方交易金額、台幣兌美元匯率 K線、微台散戶多空比及三大法人買賣超
  */
 export async function fetchMarketMarginMaintenance(
   range: string = '1y',
@@ -487,7 +487,7 @@ export async function fetchMarketMarginMaintenance(
     const params = new URLSearchParams();
     if (range) params.set('range', range);
     if (forceRefresh) params.set('refresh', '1');
-    const res = await fetch(`/api/stocks/twse/margin-maintenance?${params.toString()}`);
+    const res = await fetch(`/api/stocks/twse/market-overview?${params.toString()}`);
     if (res.ok && isJsonResponse(res)) {
       const data: MarketMarginSummary = await res.json();
       if (data && Array.isArray(data.series) && data.series.length > 0) {
@@ -495,7 +495,7 @@ export async function fetchMarketMarginMaintenance(
       }
     }
   } catch (err) {
-    console.warn('fetchMarketMarginMaintenance network fetch error:', err);
+    console.warn('fetchMarketOverview network fetch error:', err);
   }
   return null;
 }

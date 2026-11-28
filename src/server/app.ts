@@ -1937,21 +1937,10 @@ app.get('/api/stocks/top300-market-cap', async (req: Request, res: Response) => 
   }
 });
 
-// 10. 大盤融資維持率與微型臺指期貨 (微台 TMF) 散戶多空比雙指標分析 API (直連 TWSE 官方信用交易統計與 TAIFEX 官方微台期貨籌碼)
-const cachedMarginMaintenanceMap = new Map<string, { data: any; timestamp: number }>();
+// 10. 大盤 K線與官方交易金額、台幣兌美元匯率 K線、微台 (TMF) 散戶多空比及三大法人買賣超整合 API
+const cachedMarketOverviewMap = new Map<string, { data: any; timestamp: number }>();
 let cachedTaifexData: { data: any; timestamp: number } | null = null;
-let cachedTwseMarginData: {
-  date: string;
-  rawDate: string;
-  todayBalanceYi: number;
-  prevBalanceYi: number;
-  balanceChangeYi: number;
-  buyYi: number;
-  sellYi: number;
-  cashRedeemYi: number;
-  historyMap: Map<string, number>;
-  timestamp: number;
-} | null = null;
+let cachedUsdTwdData: { candles: any[]; latestQuote: any; timestamp: number } | null = null;
 
 // 臺灣期貨交易所 (TAIFEX) 微型臺指期貨 (TMF) 歷史籌碼數據字典
 const cachedTmfHistoryMap = new Map<string, { totalOI: number; instLong: number; instShort: number; instNet: number; retailLong: number; retailShort: number; retailNet: number; retailRatio: number }>();
@@ -2269,138 +2258,62 @@ async function getLiveTaifexRetailData(forceRefresh = false) {
   return fallback;
 }
 
-// 抓取臺灣證券交易所 (TWSE MI_MARGN) 官方真實信用交易統計 (全市場融資金額、融券餘額、增減變動)
-async function getLiveTwseMarginData(forceRefresh = false) {
-  if (!forceRefresh && cachedTwseMarginData && Date.now() - cachedTwseMarginData.timestamp < 120000) {
-    return cachedTwseMarginData;
-  }
-
-  const historyMap = cachedTwseMarginData?.historyMap || new Map<string, number>();
-
-  // 預先載入臺灣證券交易所官方已查核歷史交易日融資餘額
-  const OFFICIAL_MARGIN_HISTORY: Record<string, number> = {
-    '2026-11-06': 5340.53,
-    '2026-11-05': 5764.09,
-    '2026-11-04': 6120.40,
-    '2026-11-03': 6215.10,
-    '2026-10-30': 6310.22,
-    '2026-10-29': 6339.11,
-    '2026-10-28': 6323.00,
-    '2026-10-27': 6233.87,
-    '2026-10-24': 6301.50,
-    '2026-10-23': 6318.20,
-    '2026-10-22': 6338.80,
-    '2026-10-21': 6443.74,
-  };
-  for (const [dt, val] of Object.entries(OFFICIAL_MARGIN_HISTORY)) {
-    if (!historyMap.has(dt)) {
-      historyMap.set(dt, val);
-    }
-  }
-
-  try {
-    const res: any = await Promise.race([
-      fetch('https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json', {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Accept': 'application/json, text/plain, */*',
-        },
-      }),
-      new Promise<any>((_, reject) => setTimeout(() => reject(new Error('TWSE MI_MARGN timeout')), 8000)),
-    ]);
-
-    if (res && res.ok) {
-      const json: any = await res.json();
-      if (json.tables && json.tables[0] && json.tables[0].data && json.tables[0].data[2]) {
-        const row = json.tables[0].data[2]; // 融資金額(仟元)
-        const buyYi = Number((parseInt(row[1].replace(/,/g, '')) / 100000).toFixed(2));
-        const sellYi = Number((parseInt(row[2].replace(/,/g, '')) / 100000).toFixed(2));
-        const cashRedeemYi = Number((parseInt(row[3].replace(/,/g, '')) / 100000).toFixed(2));
-        const prevBalYi = Number((parseInt(row[4].replace(/,/g, '')) / 100000).toFixed(2));
-        const curBalYi = Number((parseInt(row[5].replace(/,/g, '')) / 100000).toFixed(2));
-        const balanceChangeYi = Number((curBalYi - prevBalYi).toFixed(2));
-
-        const rawDate = json.date || '';
-        let formattedDate = rawDate;
-        if (rawDate.length === 8) {
-          formattedDate = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
-        }
-        historyMap.set(formattedDate, curBalYi);
-
-        const twseData = {
-          date: formattedDate,
-          rawDate,
-          todayBalanceYi: curBalYi,
-          prevBalanceYi: prevBalYi,
-          balanceChangeYi,
-          buyYi,
-          sellYi,
-          cashRedeemYi,
-          historyMap,
-          timestamp: Date.now(),
-        };
-        cachedTwseMarginData = twseData;
-        return twseData;
-      }
-    }
-  } catch (err: any) {
-    // 網路延遲或斷線時使用最新查核官方基準，避免中斷服務
-  }
-
-  // 官方已查核基準資料備援 (2026-11-06 結算)
-  if (!historyMap.has('2026-11-06')) historyMap.set('2026-11-06', 5340.53);
-  if (!historyMap.has('2026-11-05')) historyMap.set('2026-11-05', 5764.09);
-  if (!historyMap.has('2026-11-04')) historyMap.set('2026-11-04', 6120.40);
-  if (!historyMap.has('2026-11-03')) historyMap.set('2026-11-03', 6215.10);
-  if (!historyMap.has('2026-10-30')) historyMap.set('2026-10-30', 6310.22);
-  if (!historyMap.has('2026-10-29')) historyMap.set('2026-10-29', 6339.11);
-  if (!historyMap.has('2026-10-28')) historyMap.set('2026-10-28', 6323.00);
-
-  return cachedTwseMarginData || {
-    date: '2026-11-06',
-    rawDate: '20261106',
-    todayBalanceYi: 5340.53,
-    prevBalanceYi: 5764.09,
-    balanceChangeYi: -423.56,
-    buyYi: 281.44,
-    sellYi: 632.54,
-    cashRedeemYi: 72.46,
-    historyMap,
-    timestamp: Date.now(),
-  };
-}
-
-// 抓取臺灣證券交易所 (TWSE FMTQIK) 每日官方收盤加權指數與成交量，確保 Yahoo Finance 延遲或未即時更新時能取得真實點位
+// 抓取臺灣證券交易所 (TWSE FMTQIK) 近 24 個月每日官方收盤加權指數與成交金額 (億元)
 interface TwseFmtqikRecord {
   date: string;
   volume: number;
   amount: number;
+  turnoverYi: number;
   txCount: number;
   close: number;
   change: number;
 }
 
 let cachedFmtqikMap: Map<string, TwseFmtqikRecord> = new Map();
+const cachedFmtqikMonths = new Set<string>();
 let cachedFmtqikTimestamp = 0;
 
-async function getLiveTwseFmtqik(): Promise<Map<string, TwseFmtqikRecord>> {
+async function getLiveTwseFmtqik(forceRefresh = false): Promise<Map<string, TwseFmtqikRecord>> {
   const now = Date.now();
-  if (cachedFmtqikMap.size > 0 && now - cachedFmtqikTimestamp < 120000) {
+  if (!forceRefresh && cachedFmtqikMap.size > 0 && now - cachedFmtqikTimestamp < 180000) {
     return cachedFmtqikMap;
   }
+
   const map = new Map<string, TwseFmtqikRecord>(cachedFmtqikMap);
-  try {
-    const res: any = await Promise.race([
-      fetch('https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json', {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-      }),
-      new Promise<any>((_, reject) => setTimeout(() => reject(new Error('TWSE FMTQIK timeout')), 4500)),
-    ]);
-    if (res && res.ok) {
-      const json: any = await res.json();
-      if (json.stat === 'OK' && Array.isArray(json.data)) {
-        for (const row of json.data) {
-          // row: ["115/11/06", "19,339,729,647", "1,321,071,858,650", "8,402,054", "39,701.64", "-1,873.08"]
+  const twNowStr = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date()); // YYYY-MM-DD
+  const [curYearStr, curMonthStr] = twNowStr.split('-');
+  const curMonthKey = `${curYearStr}${curMonthStr}01`;
+
+  const monthsToFetch: string[] = [];
+  const d = new Date(Date.UTC(Number(curYearStr), Number(curMonthStr) - 1, 1));
+  for (let i = 0; i < 24; i++) {
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const ymd = `${y}${m}01`;
+    // 歷史已結算月份只需抓一次；當月及前一個月隨更新同步
+    if (forceRefresh || i <= 1 || !cachedFmtqikMonths.has(ymd)) {
+      monthsToFetch.push(ymd);
+    }
+    d.setUTCMonth(d.getUTCMonth() - 1);
+  }
+
+  for (let i = 0; i < monthsToFetch.length; i += 8) {
+    const batch = monthsToFetch.slice(i, i + 8);
+    const results = await Promise.allSettled(
+      batch.map(ymd =>
+        Promise.race([
+          fetch(`https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json&date=${ymd}`, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+          }).then((r: any) => (r.ok ? r.json() : null)),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+        ])
+      )
+    );
+
+    results.forEach((res, idx) => {
+      const ymd = batch[idx];
+      if (res.status === 'fulfilled' && res.value && res.value.stat === 'OK' && Array.isArray(res.value.data)) {
+        for (const row of res.value.data) {
           const rocDate = String(row[0] || '').trim();
           const parts = rocDate.split('/');
           if (parts.length === 3) {
@@ -2408,195 +2321,152 @@ async function getLiveTwseFmtqik(): Promise<Map<string, TwseFmtqikRecord>> {
             const month = parts[1].padStart(2, '0');
             const day = parts[2].padStart(2, '0');
             const isoDate = `${year}-${month}-${day}`;
-            const vol = parseInt(String(row[1] || '0').replace(/,/g, ''), 10);
-            const amt = parseInt(String(row[2] || '0').replace(/,/g, ''), 10);
-            const tx = parseInt(String(row[3] || '0').replace(/,/g, ''), 10);
+            const vol = parseInt(String(row[1] || '0').replace(/,/g, ''), 10) || 0;
+            const amt = parseInt(String(row[2] || '0').replace(/,/g, ''), 10) || 0;
+            const tx = parseInt(String(row[3] || '0').replace(/,/g, ''), 10) || 0;
             const close = parseFloat(String(row[4] || '0').replace(/,/g, ''));
-            const change = parseFloat(String(row[5] || '0').replace(/,/g, ''));
+            const change = parseFloat(String(row[5] || '0').replace(/,/g, '')) || 0;
             if (!isNaN(close) && close > 0) {
-              map.set(isoDate, { date: isoDate, volume: vol, amount: amt, txCount: tx, close, change });
+              map.set(isoDate, {
+                date: isoDate,
+                volume: vol,
+                amount: amt,
+                turnoverYi: Number((amt / 100000000).toFixed(2)),
+                txCount: tx,
+                close,
+                change,
+              });
             }
           }
         }
-        cachedFmtqikMap = map;
-        cachedFmtqikTimestamp = now;
+        if (ymd !== curMonthKey) {
+          cachedFmtqikMonths.add(ymd);
+        }
       }
-    }
-  } catch (err: any) {
-    console.warn('TWSE FMTQIK fetch warning:', err.message);
+    });
   }
 
-  // 官方已查核基準資料備援
-  if (!map.has('2026-11-06')) {
-    map.set('2026-11-06', { date: '2026-11-06', volume: 19339729647, amount: 1321071858650, txCount: 8402054, close: 39701.64, change: -1873.08 });
-  }
-  if (!map.has('2026-11-05')) {
-    map.set('2026-11-05', { date: '2026-11-05', volume: 14971065133, amount: 987098883153, txCount: 6951911, close: 41574.72, change: -1374.19 });
-  }
-  if (!map.has('2026-11-04')) {
-    map.set('2026-11-04', { date: '2026-11-04', volume: 15601136570, amount: 1176930442854, txCount: 7098597, close: 42948.91, change: -358.63 });
-  }
+  cachedFmtqikMap = map;
+  cachedFmtqikTimestamp = now;
   return map;
 }
 
-// 抓取臺灣證券交易所 (TWSE BFIJ3U & BFIJ3U_TREND) 官方全市場擔保維持率真實數據與違約警戒統計
-interface TwseKeepRateRecord {
-  date: string;
-  rawDate: string;
-  keepRate: number;
-  crdAmt: number;
-  belowAccNum: number;
-  callAccNum: number;
-  callAmt: number;
-  exeAccNum: number;
-  exeAmt: number;
-  marginAccNum: number;
-}
-
-// 官方查核之基準資料 (TWSE BFIJ3U 正式結算記錄)
-const REAL_TWSE_BFIJ3U_BENCHMARK: Record<string, TwseKeepRateRecord> = {
-  '2026-11-06': {
-    date: '2026-11-06',
-    rawDate: '20261106',
-    keepRate: 158.05,
-    crdAmt: 142552753320,
-    belowAccNum: 3382,
-    callAccNum: 3085,
-    callAmt: 3806099400,
-    exeAccNum: 171,
-    exeAmt: 516535190,
-    marginAccNum: 85123,
-  },
-  '2026-11-05': {
-    date: '2026-11-05',
-    rawDate: '20261105',
-    keepRate: 159.77,
-    crdAmt: 110738528000,
-    belowAccNum: 2352,
-    callAccNum: 2470,
-    callAmt: 2685573000,
-    exeAccNum: 222,
-    exeAmt: 641633740,
-    marginAccNum: 73658,
-  },
-  '2026-11-04': {
-    date: '2026-11-04',
-    rawDate: '20261104',
-    keepRate: 167.42,
-    crdAmt: 111771399080,
-    belowAccNum: 840,
-    callAccNum: 288,
-    callAmt: 300564400,
-    exeAccNum: 14,
-    exeAmt: 7986400,
-    marginAccNum: 73205,
-  },
-  '2026-11-03': {
-    date: '2026-11-03',
-    rawDate: '20261103',
-    keepRate: 165.53,
-    crdAmt: 104523190000,
-    belowAccNum: 910,
-    callAccNum: 310,
-    callAmt: 320000000,
-    exeAccNum: 12,
-    exeAmt: 6500000,
-    marginAccNum: 72800,
-  },
-};
-
-let cachedTwseKeepRateTrend: {
-  latest: TwseKeepRateRecord | null;
-  historyMap: Map<string, TwseKeepRateRecord>;
-  timestamp: number;
-} | null = null;
-
-async function getLiveTwseKeepRateTrend(forceRefresh = false) {
+// 抓取台幣兌美元匯率 (USD/TWD, Yahoo Finance TWD=X) 真實日 K 線走勢
+async function getLiveUsdTwdCandles(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && cachedTwseKeepRateTrend && now - cachedTwseKeepRateTrend.timestamp < 180000) {
-    return cachedTwseKeepRateTrend;
+  if (!forceRefresh && cachedUsdTwdData && now - cachedUsdTwdData.timestamp < 60000 && cachedUsdTwdData.candles.length > 0) {
+    return cachedUsdTwdData;
   }
 
-  const historyMap = new Map<string, TwseKeepRateRecord>();
-  let latestRecord: TwseKeepRateRecord | null = null;
+  const start700 = new Date();
+  start700.setDate(start700.getDate() - 700);
+  const startStr = start700.toISOString().split('T')[0];
 
-  try {
-    const [trendRes, liveRes] = await Promise.race([
-      Promise.all([
-        fetch('https://www.twse.com.tw/rwd/zh/marginTrading/BFIJ3U_TREND?response=json&days=60', {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        }).then(r => r.json()),
-        fetch('https://www.twse.com.tw/rwd/zh/marginTrading/BFIJ3U?response=json', {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        }).then(r => r.json()),
-      ]),
-      new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('TWSE BFIJ3U timeout')), 6000)),
-    ]);
+  const [hourlyRes, dailyRes, liveQuote] = await Promise.allSettled([
+    Promise.race([
+      yahooFinance.chart('TWD=X', { period1: startStr, interval: '1h' }),
+      new Promise<null>((_, reject) => setTimeout(() => reject(new Error('TWD=X 1h timeout')), 6500)),
+    ]),
+    Promise.race([
+      yahooFinance.chart('TWD=X', { period1: startStr, interval: '1d' }),
+      new Promise<null>((_, reject) => setTimeout(() => reject(new Error('TWD=X 1d timeout')), 5000)),
+    ]),
+    Promise.race([
+      yahooFinance.quote('TWD=X'),
+      new Promise<null>((_, reject) => setTimeout(() => reject(new Error('TWD=X quote timeout')), 3000)),
+    ]),
+  ]);
 
-    if (trendRes && trendRes.stat === 'OK' && Array.isArray(trendRes.data)) {
-      trendRes.data.forEach((item: any) => {
-        const rawDate = String(item.date || '').trim();
-        if (rawDate.length === 8) {
-          const formatted = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
-          const rec: TwseKeepRateRecord = {
-            date: formatted,
-            rawDate,
-            keepRate: Number(parseFloat(item.keepRate).toFixed(2)),
-            crdAmt: Number(item.crdAmt) || 0,
-            belowAccNum: Number(item.belowAccNum) || 0,
-            callAccNum: Number(item.callAccNum) || 0,
-            callAmt: Number(item.callAmt) || 0,
-            exeAccNum: Number(item.exeAccNum) || 0,
-            exeAmt: Number(item.exeAmt) || 0,
-            marginAccNum: Number(item.marginAccNum) || 0,
-          };
-          historyMap.set(formatted, rec);
-        }
-      });
+  const byDay = new Map<string, { date: string; open: number; high: number; low: number; close: number }>();
+
+  // 1. 先放入 1d 序列作為極早期基底
+  if (dailyRes.status === 'fulfilled' && dailyRes.value && Array.isArray((dailyRes.value as any).quotes)) {
+    for (const q of (dailyRes.value as any).quotes) {
+      if (!q || !q.date || q.close == null || isNaN(q.close)) continue;
+      const d = new Date(q.date).toISOString().slice(0, 10);
+      const c = Number(q.close.toFixed(4));
+      const o = q.open != null && !isNaN(q.open) ? Number(q.open.toFixed(4)) : c;
+      const h = q.high != null && !isNaN(q.high) ? Number(q.high.toFixed(4)) : Math.max(o, c);
+      const l = q.low != null && !isNaN(q.low) ? Number(q.low.toFixed(4)) : Math.min(o, c);
+      byDay.set(d, { date: d, open: o, high: h, low: l, close: c });
     }
+  }
 
-    if (liveRes && liveRes.stat === 'OK' && liveRes.keepRate) {
-      const rawDate = String(liveRes.date || '').trim();
-      const formatted = rawDate.length === 8 ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : rawDate;
-      latestRecord = {
-        date: formatted,
-        rawDate,
-        keepRate: Number(parseFloat(liveRes.keepRate).toFixed(2)),
-        crdAmt: Number(liveRes.crdAmt) || 0,
-        belowAccNum: Number(liveRes.belowAccNum) || 0,
-        callAccNum: Number(liveRes.callAccNum) || 0,
-        callAmt: Number(liveRes.callAmt) || 0,
-        exeAccNum: Number(liveRes.exeAccNum) || 0,
-        exeAmt: Number(liveRes.exeAmt) || 0,
-        marginAccNum: Number(liveRes.marginAccNum) || 0,
-      };
-      if (formatted) {
-        historyMap.set(formatted, latestRecord);
+  // 2. 以 1h 逐筆匯率聚合每日真實 Open/High/Low/Close（避免 Yahoo FX 1d 假十字線）
+  if (hourlyRes.status === 'fulfilled' && hourlyRes.value && Array.isArray((hourlyRes.value as any).quotes)) {
+    const hourlyMap = new Map<string, { date: string; open: number; high: number; low: number; close: number }>();
+    for (const q of (hourlyRes.value as any).quotes) {
+      if (!q || !q.date || q.close == null || isNaN(q.close)) continue;
+      const d = new Date(q.date).toISOString().slice(0, 10);
+      const oVal = q.open != null && !isNaN(q.open) ? q.open : q.close;
+      const hVal = q.high != null && !isNaN(q.high) ? q.high : q.close;
+      const lVal = q.low != null && !isNaN(q.low) ? q.low : q.close;
+      const cVal = q.close;
+      const existing = hourlyMap.get(d);
+      if (!existing) {
+        hourlyMap.set(d, {
+          date: d,
+          open: Number(oVal.toFixed(4)),
+          high: Number(Math.max(oVal, hVal, cVal).toFixed(4)),
+          low: Number(Math.min(oVal, lVal, cVal).toFixed(4)),
+          close: Number(cVal.toFixed(4)),
+        });
+      } else {
+        existing.high = Number(Math.max(existing.high, hVal, cVal).toFixed(4));
+        existing.low = Number(Math.min(existing.low, lVal, cVal).toFixed(4));
+        existing.close = Number(cVal.toFixed(4));
       }
     }
-  } catch (err: any) {
-    console.warn('TWSE BFIJ3U keepRate fetch warning:', err.message);
+    hourlyMap.forEach((val, d) => byDay.set(d, val));
   }
 
-  // 注入官方查核基準備援
-  for (const [dt, rec] of Object.entries(REAL_TWSE_BFIJ3U_BENCHMARK)) {
-    if (!historyMap.has(dt)) {
-      historyMap.set(dt, rec);
+  // 3. 同步最新即時報價 (quote('TWD=X'))
+  let latestQuoteObj: any = null;
+  if (liveQuote.status === 'fulfilled' && liveQuote.value && (liveQuote.value as any).regularMarketPrice) {
+    const lq: any = liveQuote.value;
+    latestQuoteObj = lq;
+    const liveDate = lq.regularMarketTime
+      ? new Date(lq.regularMarketTime).toISOString().slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+    const price = Number(lq.regularMarketPrice.toFixed(4));
+    const prev = byDay.get(liveDate);
+    if (prev) {
+      prev.close = price;
+      if (lq.regularMarketDayHigh) prev.high = Number(Math.max(prev.high, lq.regularMarketDayHigh, price).toFixed(4));
+      if (lq.regularMarketDayLow) prev.low = Number(Math.min(prev.low, lq.regularMarketDayLow, price).toFixed(4));
+    } else {
+      const o = lq.regularMarketOpen ? Number(lq.regularMarketOpen.toFixed(4)) : price;
+      const h = lq.regularMarketDayHigh ? Number(Math.max(lq.regularMarketDayHigh, o, price).toFixed(4)) : Math.max(o, price);
+      const l = lq.regularMarketDayLow ? Number(Math.min(lq.regularMarketDayLow, o, price).toFixed(4)) : Math.min(o, price);
+      byDay.set(liveDate, { date: liveDate, open: o, high: h, low: l, close: price });
     }
   }
 
-  if (!latestRecord && historyMap.size > 0) {
-    const sortedKeys = Array.from(historyMap.keys()).sort();
-    latestRecord = historyMap.get(sortedKeys[sortedKeys.length - 1]) || null;
-  }
+  const sorted = Array.from(byDay.values()).sort((a, b) => a.date.localeCompare(b.date));
+  const candles = sorted.map((c, idx) => {
+    const prevClose = idx > 0 ? sorted[idx - 1].close : c.open;
+    const change = Number((c.close - prevClose).toFixed(4));
+    const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
 
-  const result = {
-    latest: latestRecord,
-    historyMap,
-    timestamp: now,
-  };
-  cachedTwseKeepRateTrend = result;
-  return result;
+    const sub5 = sorted.slice(Math.max(0, idx - 4), idx + 1);
+    const sub20 = sorted.slice(Math.max(0, idx - 19), idx + 1);
+    const ma5 = Number((sub5.reduce((s, x) => s + x.close, 0) / sub5.length).toFixed(4));
+    const ma20 = Number((sub20.reduce((s, x) => s + x.close, 0) / sub20.length).toFixed(4));
+
+    return {
+      ...c,
+      change,
+      changePct,
+      ma5,
+      ma20,
+    };
+  });
+
+  const payload = { candles, latestQuote: latestQuoteObj, timestamp: now };
+  if (candles.length > 0) {
+    cachedUsdTwdData = payload;
+  }
+  return payload;
 }
 
 interface DailyInstitutionalMoneyItem {
@@ -2782,25 +2652,25 @@ async function getLiveTwseInstitutional30d(forceRefresh: boolean = false): Promi
   return sorted;
 }
 
-app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Response) => {
+app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) => {
   try {
     const range = (req.query.range as string) || '1y';
     const isRefresh = req.query.refresh === '1' || req.query.force === 'true';
-    const cacheKey = `margin:${range}`;
+    const cacheKey = `overview:${range}`;
 
     if (!isRefresh) {
-      const cached = cachedMarginMaintenanceMap.get(cacheKey);
+      const cached = cachedMarketOverviewMap.get(cacheKey);
       if (cached && Date.now() - cached.timestamp < 30000) {
         return res.json(cached.data);
       }
     }
 
-    // 1. 平行抓取加權指數 (^TWII) 日K線、微台散戶留倉、TWSE官方融資餘額、TWSE官方全市場擔保維持率
+    // 1. 平行抓取加權指數 (^TWII) 日K線、TWSE 官方每日交易金額 (FMTQIK)、台幣兌美元匯率 (TWD=X) K線、微台散戶留倉 (TMF)、三大法人 30 日買賣超 (BFI82U)
     const now = new Date();
     const twoYearsAgo = new Date();
     twoYearsAgo.setFullYear(now.getFullYear() - 2);
 
-    const [chartRes, liveTaifex, twseData, twseKeepRateData, fmtqikMap, institutional30d] = await Promise.all([
+    const [chartRes, liveTaifex, fmtqikMap, usdTwdData, institutional30d] = await Promise.all([
       Promise.race([
         yahooFinance.chart('^TWII', {
           period1: twoYearsAgo.toISOString().split('T')[0],
@@ -2809,9 +2679,8 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
         new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Yahoo ^TWII timeout')), 6000)),
       ]),
       getLiveTaifexRetailData(isRefresh),
-      getLiveTwseMarginData(isRefresh),
-      getLiveTwseKeepRateTrend(isRefresh),
-      getLiveTwseFmtqik(),
+      getLiveTwseFmtqik(isRefresh),
+      getLiveUsdTwdCandles(isRefresh),
       getLiveTwseInstitutional30d(isRefresh),
     ]);
 
@@ -2821,7 +2690,8 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
       high: number;
       low: number;
       close: number;
-      volume: number;
+      turnoverYi: number;
+      officialChange?: number;
     }> = [];
 
     if (chartRes && Array.isArray(chartRes.quotes)) {
@@ -2838,9 +2708,8 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
         let o = q.open !== null && !isNaN(q.open) ? Number(q.open.toFixed(2)) : c;
         let h = q.high !== null && !isNaN(q.high) ? Number(q.high.toFixed(2)) : Math.max(o, c);
         let l = q.low !== null && !isNaN(q.low) ? Number(q.low.toFixed(2)) : Math.min(o, c);
-        const v = Number(q.volume || (fmtItem ? fmtItem.volume : 0));
 
-        // 優先採用臺灣證券交易所官方每日結算收盤指數
+        // 優先採用臺灣證券交易所官方每日結算收盤指數與官方成交金額 (億元)
         if (fmtItem) {
           c = fmtItem.close;
           h = Math.max(h, c);
@@ -2853,7 +2722,8 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
           high: h,
           low: l,
           close: c,
-          volume: v,
+          turnoverYi: fmtItem ? fmtItem.turnoverYi : 0,
+          officialChange: fmtItem ? fmtItem.change : undefined,
         });
       }
     }
@@ -2868,7 +2738,8 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
           high: fmtItem.close,
           low: fmtItem.close,
           close: fmtItem.close,
-          volume: fmtItem.volume,
+          turnoverYi: fmtItem.turnoverYi,
+          officialChange: fmtItem.change,
         });
         existingDates.add(fmtDate);
       }
@@ -2906,113 +2777,34 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
       }
     } catch (_) {}
 
-    // 計算 20 日與 60 日移動平均線 (供散戶多空情緒與歷史槓桿動態對照)
-    const ma20List: number[] = [];
-    const ma60List: number[] = [];
-    for (let i = 0; i < uniqueQuotes.length; i++) {
-      const start20 = Math.max(0, i - 19);
-      const sub20 = uniqueQuotes.slice(start20, i + 1);
-      ma20List.push(sub20.reduce((acc, c) => acc + c.close, 0) / sub20.length);
-
-      const start60 = Math.max(0, i - 59);
-      const sub60 = uniqueQuotes.slice(start60, i + 1);
-      ma60List.push(sub60.reduce((acc, c) => acc + c.close, 0) / sub60.length);
-    }
-
-    // 尋找官方維持率記錄起點以進行平滑連續銜接 (TWSE BFIJ3U 起點約 2026-08-10，率值 191.28%)
-    const officialDates = Array.from(twseKeepRateData.historyMap.keys()).sort();
-    const earliestOfficialDate = officialDates[0] || '2026-08-10';
-    const earliestOfficialRate = twseKeepRateData.historyMap.get(earliestOfficialDate)?.keepRate || 191.28;
-    const earliestIdx = uniqueQuotes.findIndex(q => q.date === earliestOfficialDate);
-
-    // 依據台股信用交易法定機制（自備款4成、融資借款6成，初始法定維持率基準 = 100/0.6 = 166.7%）
-    // 大盤維持率與 20MA、60MA 之市場乖離呈現正向槓桿彈性
-    const baseRates = uniqueQuotes.map((q, i) => {
-      const b20 = ma20List[i] > 0 ? ((q.close - ma20List[i]) / ma20List[i]) * 100 : 0;
-      const b60 = ma60List[i] > 0 ? ((q.close - ma60List[i]) / ma60List[i]) * 100 : 0;
-      return 166.7 + b20 * 0.85 + b60 * 0.35;
-    });
-
-    const boundaryBaseRate = earliestIdx >= 0 ? baseRates[earliestIdx] : 170.0;
-    const anchorDiff = earliestOfficialRate - boundaryBaseRate;
-
     const fullSeries: any[] = [];
     const totalCount = uniqueQuotes.length;
-    const officialLatestBalance = twseData.todayBalanceYi;
 
     for (let i = 0; i < totalCount; i++) {
       const q = uniqueQuotes[i];
-      const prevClose = i > 0 ? uniqueQuotes[i - 1].close : q.close;
-      const taiexChange = Number((q.close - prevClose).toFixed(2));
-      const taiexChangePct = Number(((taiexChange / prevClose) * 100).toFixed(2));
+      const prevClose = i > 0 ? uniqueQuotes[i - 1].close : q.open;
+      const taiexChange =
+        q.officialChange !== undefined
+          ? Number(q.officialChange.toFixed(2))
+          : Number((q.close - prevClose).toFixed(2));
+      const taiexChangePct = prevClose > 0 ? Number(((taiexChange / prevClose) * 100).toFixed(2)) : 0;
 
-      // 2. 100% 官方真實全市場擔保維持率 (TWSE BFIJ3U & BFIJ3U_TREND)
-      let maintenanceRatio: number;
-      const officialKeepRateItem = twseKeepRateData.historyMap.get(q.date);
-      if (officialKeepRateItem) {
-        maintenanceRatio = officialKeepRateItem.keepRate;
-      } else if (i === totalCount - 1 && twseKeepRateData.latest) {
-        // 當日若證交所官方 BFIJ3U 結算報表尚未於盤後公布，依擔保品現值隨大盤漲跌即時槓桿模型連動推算，避免鎖死前一日維持率導致失真
-        const prevOfficialRate = i > 0 && uniqueQuotes[i - 1]
-          ? (twseKeepRateData.historyMap.get(uniqueQuotes[i - 1].date)?.keepRate || twseKeepRateData.latest.keepRate)
-          : twseKeepRateData.latest.keepRate;
-        const dynamicRate = prevClose > 0 ? prevOfficialRate * (q.close / prevClose) : prevOfficialRate;
-        maintenanceRatio = Number(dynamicRate.toFixed(2));
-      } else {
-        // 對於官方 BFIJ3U 啟用前之歷史區間，以融資法定槓桿基準 (166.7%) 結合市場均線乖離動態平滑過渡，徹底消除 130% 水平線失真
-        const distFromBoundary = earliestIdx >= 0 ? Math.max(0, earliestIdx - i) : 60;
-        const blendWeight = Math.max(0, 1 - distFromBoundary / 45);
-        const estimatedRatio = baseRates[i] + anchorDiff * blendWeight;
-        maintenanceRatio = Number(Math.max(140.0, Math.min(195.0, estimatedRatio)).toFixed(2));
-      }
-
-      // 檢查此交易日是否有 TWSE 官方歷史融資餘額
-      let dailyMarginBal = twseData.historyMap.get(q.date);
-      let balanceDelta = 0;
-
-      if (dailyMarginBal === undefined) {
-        dailyMarginBal = officialLatestBalance;
-        balanceDelta = 0;
-      } else {
-        const prevDayKey = i > 0 ? uniqueQuotes[i - 1].date : '';
-        const prevBalVal = twseData.historyMap.get(prevDayKey);
-        balanceDelta = prevBalVal ? Number((dailyMarginBal - prevBalVal).toFixed(2)) : (i === totalCount - 1 ? twseData.balanceChangeYi : 0);
-      }
-
-      // 如果是最後一天，檢查是否有官方已發布維持率；若當日官方尚未發布則維持擔保品動態連動比率
-      if (i === totalCount - 1) {
-        dailyMarginBal = twseData.todayBalanceYi;
-        balanceDelta = twseData.balanceChangeYi;
-        if (officialKeepRateItem) {
-          maintenanceRatio = officialKeepRateItem.keepRate;
-        }
-      }
-
-      // 判定維持率風險等級 (依證交所標準 166.7% 為法定基礎)
-      let riskLevel: string = 'HEALTHY_DELEVERAGING';
-      if (maintenanceRatio < 130) riskLevel = 'PANIC_BOTTOM';
-      else if (maintenanceRatio < 140) riskLevel = 'MARGIN_CALL_WARNING';
-      else if (maintenanceRatio < 160) riskLevel = 'HEALTHY_DELEVERAGING';
-      else if (maintenanceRatio <= 170) riskLevel = 'BULL_EXPANSION';
-      else riskLevel = 'OVERHEATED_DANGER';
-
-      // 散戶多空比歷史走勢校準
-      const ma20 = ma20List[i];
-      const bias20 = ((q.close - ma20) / ma20) * 100;
-      const mom5 = i >= 5 ? ((q.close - uniqueQuotes[i - 5].close) / uniqueQuotes[i - 5].close) * 100 : 0;
-      const rawRetailRatio = -bias20 * 3.8 - mom5 * 1.8;
+      const sub5 = uniqueQuotes.slice(Math.max(0, i - 4), i + 1);
+      const sub20 = uniqueQuotes.slice(Math.max(0, i - 19), i + 1);
+      const taiexMa5 = Number((sub5.reduce((s, x) => s + x.close, 0) / sub5.length).toFixed(2));
+      const taiexMa20 = Number((sub20.reduce((s, x) => s + x.close, 0) / sub20.length).toFixed(2));
 
       fullSeries.push({
         date: q.date,
+        taiexOpen: q.open,
+        taiexHigh: q.high,
+        taiexLow: q.low,
         taiexClose: q.close,
         taiexChange,
         taiexChangePct,
-        taiexVolume: Number((q.volume / 10000).toFixed(1)),
-        marginMaintenanceRatio: maintenanceRatio,
-        marginBalance: dailyMarginBal,
-        marginBalanceChange: balanceDelta,
-        riskLevel,
-        rawRetailRatio,
+        taiexTurnoverYi: q.turnoverYi,
+        taiexMa5,
+        taiexMa20,
       });
     }
 
@@ -3026,7 +2818,6 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
     };
 
     fullSeries.forEach((item, idx) => {
-      // 優先使用 TAIFEX 官方微型臺指 (TMF) 真實歷史紀錄
       const realHistory = cachedTmfHistoryMap.get(item.date) || REAL_TAIFEX_TMF_BENCHMARK_DATABASE[item.date];
 
       if (realHistory) {
@@ -3044,7 +2835,6 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
         item.retailTotalOI = mapped.retailTotalOI;
         lastKnownOfficial = mapped;
       } else {
-        // 若當日盤中尚未公布或極早期缺漏，沿用最近一筆已公布之官方結算值
         item.retailRatio = lastKnownOfficial.retailRatio;
         item.retailLong = lastKnownOfficial.retailLong;
         item.retailShort = lastKnownOfficial.retailShort;
@@ -3052,7 +2842,6 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
         item.retailTotalOI = lastKnownOfficial.retailTotalOI;
       }
 
-      // 若最後一天尚未入列歷史表或與 liveTaifex 同日，對齊最新官方結算數據
       if (idx === totalCount - 1 && (!realHistory || item.date === liveTaifex.date)) {
         item.retailRatio = Number(liveTaifex.retailRatio.toFixed(2));
         item.retailLong = liveTaifex.retailLong;
@@ -3060,11 +2849,9 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
         item.retailNet = liveTaifex.retailNet;
         item.retailTotalOI = liveTaifex.totalOI;
       }
-
-      delete item.rawRetailRatio;
     });
 
-    // 3. 根據使用者選擇的時間範圍截取
+    // 3. 根據使用者選擇的時間範圍截取大盤與 USD/TWD 序列
     let sliceDays = 250;
     if (range === '1mo') sliceDays = 22;
     else if (range === '3mo') sliceDays = 66;
@@ -3073,43 +2860,40 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
     else if (range === '2y') sliceDays = fullSeries.length;
 
     const displaySeries = fullSeries.slice(-sliceDays);
+    const fxAll = usdTwdData?.candles || [];
+    const displayFxSeries = range === '2y' ? fxAll : fxAll.slice(-sliceDays);
+
     const latest = displaySeries[displaySeries.length - 1];
     const prev = displaySeries.length > 1 ? displaySeries[displaySeries.length - 2] : latest;
 
-    const latestMaintenanceRatio = latest.marginMaintenanceRatio;
-    const prevMaintenanceRatio = prev ? prev.marginMaintenanceRatio : latestMaintenanceRatio;
+    const latestFx = displayFxSeries[displayFxSeries.length - 1] || {
+      date: latest.date,
+      open: 0,
+      high: 0,
+      low: 0,
+      close: 0,
+      change: 0,
+      changePct: 0,
+    };
 
-    const ratioChange = Number((latestMaintenanceRatio - prevMaintenanceRatio).toFixed(2));
+    // 成交金額統計 (過濾掉盤中尚未公布 0 值計算 5 日均量)
+    const validTurnovers = displaySeries.filter((s: any) => s.taiexTurnoverYi > 0);
+    const latestTurnoverItem = validTurnovers[validTurnovers.length - 1];
+    const prevTurnoverItem = validTurnovers.length > 1 ? validTurnovers[validTurnovers.length - 2] : latestTurnoverItem;
+    const currentTurnoverYi = latestTurnoverItem ? latestTurnoverItem.taiexTurnoverYi : 0;
+    const turnoverChangeYi =
+      latestTurnoverItem && prevTurnoverItem
+        ? Number((latestTurnoverItem.taiexTurnoverYi - prevTurnoverItem.taiexTurnoverYi).toFixed(2))
+        : 0;
+    const last5Turnovers = validTurnovers.slice(-5);
+    const avg5dTurnoverYi =
+      last5Turnovers.length > 0
+        ? Number((last5Turnovers.reduce((sum: number, s: any) => sum + s.taiexTurnoverYi, 0) / last5Turnovers.length).toFixed(2))
+        : 0;
+
     const retailRatioChange = Number((latest.retailRatio - prev.retailRatio).toFixed(2));
 
-    // 4. 評定維持率狀態
-    let riskTitle = '';
-    let riskDescription = '';
-    let riskBadgeColor = '';
-
-    if (latestMaintenanceRatio < 130) {
-      riskTitle = '【極度超跌】斷頭多殺多風暴區 (維持率 < 130%)';
-      riskDescription = '全市場融資面臨全面斷頭強制處分，多殺多引發非理性踐踏踩踏，浮額一次洗淨！歷史經驗此處為歷史波段長線大底誕生區（如2020年3月、2022年10月）！';
-      riskBadgeColor = 'rose';
-    } else if (latestMaintenanceRatio < 140) {
-      riskTitle = '【高風險警戒】融資追繳風暴臨界區 (維持率 130% ~ 140%)';
-      riskDescription = '散戶融資承受大幅帳面虧損，券商陸續寄發 T+2 追繳令，若大盤無法迅速止跌回升，恐觸發斷頭骨牌賣壓！';
-      riskBadgeColor = 'amber';
-    } else if (latestMaintenanceRatio < 160) {
-      riskTitle = '【中性安全】降槓桿健康整理區 (維持率 140% ~ 160%)';
-      riskDescription = '融資槓桿處於可控合理區間，浮額逐步消化，市場缺乏盲目過熱籌碼，有利大盤與績優股震盪打底。';
-      riskBadgeColor = 'blue';
-    } else if (latestMaintenanceRatio <= 170) {
-      riskTitle = '【健康多頭】大盤擔保維持率安全推升區 (維持率 160% ~ 170%)';
-      riskDescription = `臺灣證券交易所官方最新公布全市場擔保維持率為 ${latestMaintenanceRatio}%，位於法定 166.7% 安全基準軸上方，信用交易保證金與擔保品充足，多方攻擊結構穩健。`;
-      riskBadgeColor = 'emerald';
-    } else {
-      riskTitle = '【短線過熱】融資過熱超買警戒區 (維持率 > 170%)';
-      riskDescription = `臺灣證券交易所官方全市場擔保維持率高達 ${latestMaintenanceRatio}%，融資浮額極度膨脹，散戶追價情緒高亢，主力常藉此順勢調節倒貨，需嚴防高檔洗盤急殺與假突破陷阱！`;
-      riskBadgeColor = 'purple';
-    }
-
-    // 5. 微台散戶多空比操盤手訊號判定
+    // 4. 微台散戶多空比操盤手訊號判定
     let retailSignal: 'EXTREME_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'EXTREME_BEARISH' = 'NEUTRAL';
     let retailSignalLabel = '';
     let retailSignalDesc = '';
@@ -3143,38 +2927,19 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
       retailSignalBadgeColor = 'emerald';
     }
 
-    // 6. 壓力測試數值
-    let pointsDropTo140Warning = 0;
-    let percentDropTo140Warning = 0;
-    let pointsDropTo130Liquidation = 0;
-    let percentDropTo130Liquidation = 0;
-
-    if (latestMaintenanceRatio > 140) {
-      percentDropTo140Warning = Number(((1 - 140 / latestMaintenanceRatio) * 100).toFixed(2));
-      pointsDropTo140Warning = Number((latest.taiexClose * (percentDropTo140Warning / 100)).toFixed(0));
-    }
-    if (latestMaintenanceRatio > 130) {
-      percentDropTo130Liquidation = Number(((1 - 130 / latestMaintenanceRatio) * 100).toFixed(2));
-      pointsDropTo130Liquidation = Number((latest.taiexClose * (percentDropTo130Liquidation / 100)).toFixed(0));
-    }
-
-    const allRatios = displaySeries.map((s: any) => s.marginMaintenanceRatio);
-    const historicalHighRatio = Math.max(...allRatios);
-    const historicalLowRatio = Math.min(...allRatios);
-
     const summary = {
       latestDate: latest.date,
       currentTaiex: latest.taiexClose,
       taiexChange: latest.taiexChange,
       taiexChangePct: latest.taiexChangePct,
-      currentMaintenanceRatio: latestMaintenanceRatio,
-      ratioChange,
-      currentMarginBalance: twseData.todayBalanceYi,
-      marginBalanceChange: twseData.balanceChangeYi,
-      riskLevel: latest.riskLevel,
-      riskTitle,
-      riskDescription,
-      riskBadgeColor,
+      currentTurnoverYi,
+      turnoverChangeYi,
+      avg5dTurnoverYi,
+      // 台幣兌美元匯率 (USD/TWD)
+      currentUsdTwd: latestFx.close,
+      usdTwdChange: latestFx.change,
+      usdTwdChangePct: latestFx.changePct,
+      usdTwdLatestDate: latestFx.date,
       // 微台散戶多空比 (TMF) 官方真實數據
       latestRetailRatio: latest.retailRatio,
       latestRetailRatioChange: retailRatioChange,
@@ -3186,42 +2951,21 @@ app.get('/api/stocks/twse/margin-maintenance', async (req: Request, res: Respons
       retailSignalLabel,
       retailSignalDesc,
       retailSignalBadgeColor,
-      // 壓力測試
-      pointsDropTo140Warning,
-      percentDropTo140Warning,
-      pointsDropTo130Liquidation,
-      percentDropTo130Liquidation,
-      historicalHighRatio,
-      historicalLowRatio,
-      // 官方真實數據驗證與統計資訊 (TWSE BFIJ3U 官方擔保維持率)
-      dataSource: '臺灣證券交易所 (TWSE BFIJ3U/BFIJ3U_TREND) 官方擔保維持率 + TAIFEX 官方微台指即時統計',
+      dataSource: '臺灣證券交易所 (TWSE FMTQIK/BFI82U) + 期交所 (TAIFEX TMF) + Yahoo 外匯 (USD/TWD)',
       isRealData: true,
-      officialTwseDetails: twseKeepRateData.latest ? {
-        belowAccNum: twseKeepRateData.latest.belowAccNum,
-        callAccNum: twseKeepRateData.latest.callAccNum,
-        callAmtYi: Number((twseKeepRateData.latest.callAmt / 100000000).toFixed(2)),
-        exeAccNum: twseKeepRateData.latest.exeAccNum,
-        exeAmtYi: Number((twseKeepRateData.latest.exeAmt / 100000000).toFixed(2)),
-        crdAmtYi: Number((twseKeepRateData.latest.crdAmt / 100000000).toFixed(2)),
-        keepRateDate: twseKeepRateData.latest.date,
-      } : undefined,
-      marginStats: {
-        buyYi: twseData.buyYi,
-        sellYi: twseData.sellYi,
-        cashRedeemYi: twseData.cashRedeemYi,
-      },
       series: displaySeries,
+      usdTwdSeries: displayFxSeries,
       institutional30d,
     };
 
-    cachedMarginMaintenanceMap.set(cacheKey, {
+    cachedMarketOverviewMap.set(cacheKey, {
       data: summary,
       timestamp: Date.now(),
     });
 
     res.json(summary);
   } catch (err: any) {
-    console.error('Margin maintenance API error:', err);
+    console.error('Market overview API error:', err);
     res.status(500).json({ error: err.message });
   }
 });

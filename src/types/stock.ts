@@ -283,32 +283,38 @@ export interface FundamentalRecommendation {
 }
 
 // ==========================================
-// 大盤融資維持率與槓桿風險分析型別定義
+// 大盤 K線、交易金額、匯率與微台散戶多空比型別定義
 // ==========================================
-
-export type LeverageRiskLevel =
-  | 'PANIC_BOTTOM'          // 斷頭多殺多風暴區 (< 130%)
-  | 'MARGIN_CALL_WARNING'   // 追繳警戒區 (130% ~ 140%)
-  | 'HEALTHY_DELEVERAGING'  // 降槓桿健康整理區 (140% ~ 160%)
-  | 'BULL_EXPANSION'        // 強勢多頭推升區 (160% ~ 170%)
-  | 'OVERHEATED_DANGER';    // 融資過熱超買警戒區 (> 170%)
 
 export interface DailyMarketMarginPoint {
   date: string; // YYYY-MM-DD
+  taiexOpen: number;
+  taiexHigh: number;
+  taiexLow: number;
   taiexClose: number; // 台灣加權指數收盤點數
   taiexChange: number; // 點數漲跌
   taiexChangePct: number; // 漲跌幅 %
-  taiexVolume: number; // 大盤成交量或成交金額 (億元)
-  marginMaintenanceRatio: number; // 大盤融資維持率 % (e.g. 158.4)
-  marginBalance: number; // 全市場融資餘額 (億元) (e.g. 3120.5)
-  marginBalanceChange: number; // 融資餘額當日增減 (億元)
-  riskLevel: LeverageRiskLevel;
-  // 小台散戶多空比與期交所籌碼
-  retailRatio: number; // 散戶多空比 % (e.g. +33.8% 或 -18.5%)
+  taiexTurnoverYi: number; // 大盤官方成交金額 (億元)
+  taiexMa5?: number;
+  taiexMa20?: number;
+  // 微台散戶多空比與期交所籌碼
+  retailRatio: number; // 散戶多空比 %
   retailLong: number; // 散戶多單留倉 (口)
   retailShort: number; // 散戶空單留倉 (口)
   retailNet: number; // 散戶淨部位 (多單 - 空單, 口)
-  retailTotalOI: number; // 小台全市場未平倉總量 (口)
+  retailTotalOI: number; // 微台全市場未平倉總量 (口)
+}
+
+export interface DailyFxCandlePoint {
+  date: string; // YYYY-MM-DD
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  change: number;
+  changePct: number;
+  ma5?: number;
+  ma20?: number;
 }
 
 export interface DailyMarketInstitutionalMoney {
@@ -326,49 +332,29 @@ export interface MarketMarginSummary {
   currentTaiex: number;
   taiexChange: number;
   taiexChangePct: number;
-  currentMaintenanceRatio: number;
-  ratioChange: number; // vs 前日維持率增減百分比
-  currentMarginBalance: number; // 全市場融資餘額 (億元)
-  marginBalanceChange: number; // 融資日增減 (億元)
-  riskLevel: LeverageRiskLevel;
-  riskTitle: string;
-  riskDescription: string;
-  riskBadgeColor: string;
-  // 小台散戶多空比實時指標
+  currentTurnoverYi: number; // 最新大盤交易金額 (億元)
+  turnoverChangeYi: number; // 交易金額日增減 (億元)
+  avg5dTurnoverYi: number; // 5日均成交金額 (億元)
+  // 台幣兌美元匯率 (USD/TWD)
+  currentUsdTwd: number;
+  usdTwdChange: number;
+  usdTwdChangePct: number;
+  usdTwdLatestDate: string;
+  // 微台散戶多空比實時指標
   latestRetailRatio: number; // 最新散戶多空比 %
   latestRetailRatioChange: number; // 散戶多空比日增減 %
   latestRetailNet: number; // 散戶淨多單口數
   latestRetailLong: number; // 散戶多單口數
   latestRetailShort: number; // 散戶空單口數
-  latestRetailTotalOI: number; // 小台總未平倉量
+  latestRetailTotalOI: number; // 微台總未平倉量
   retailSignal: 'EXTREME_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'EXTREME_BEARISH';
   retailSignalLabel: string;
   retailSignalDesc: string;
   retailSignalBadgeColor: string;
-  // 操盤手極限壓力測試 (Stress Test)
-  pointsDropTo140Warning: number; // 距 140% 追繳警戒線尚可承受跌點 (點)
-  percentDropTo140Warning: number; // 距 140% 追繳警戒線尚可承受跌幅 (%)
-  pointsDropTo130Liquidation: number; // 距 130% 斷頭萬箭齊發線尚可承受跌點 (點)
-  percentDropTo130Liquidation: number; // 距 130% 斷頭線尚可承受跌幅 (%)
-  historicalHighRatio: number;
-  historicalLowRatio: number;
   dataSource?: string;
   isRealData?: boolean;
-  officialTwseDetails?: {
-    belowAccNum: number;
-    callAccNum: number;
-    callAmtYi: number;
-    exeAccNum: number;
-    exeAmtYi: number;
-    crdAmtYi: number;
-    keepRateDate: string;
-  };
-  marginStats?: {
-    buyYi: number;
-    sellYi: number;
-    cashRedeemYi: number;
-  };
   series: DailyMarketMarginPoint[];
+  usdTwdSeries: DailyFxCandlePoint[];
   institutional30d?: DailyMarketInstitutionalMoney[];
 }
 

@@ -12,7 +12,7 @@ import { MarketMarginMaintenance } from './components/MarketMarginMaintenance.ts
 import { PythonScriptModal } from './components/PythonScriptModal.tsx';
 import { MobileNav, ActiveMobileTab } from './components/MobileNav.tsx';
 import { resolveTaiwanSymbol } from './data/taiwanStocks.ts';
-import { RefreshCw, TrendingUp, Sparkles, LineChart, Scale, Star } from 'lucide-react';
+import { RefreshCw, TrendingUp, Sparkles, LineChart, Star } from 'lucide-react';
 
 export default function App() {
   // Active Stock State
@@ -311,8 +311,8 @@ export default function App() {
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Scale size={13} className={activeMobileTab === 'margin' ? 'text-amber-200' : 'text-amber-400'} />
-            <span>大盤維持率</span>
+            <LineChart size={13} className={activeMobileTab === 'margin' ? 'text-amber-200' : 'text-amber-400'} />
+            <span>大盤K線籌碼</span>
           </button>
           <button
             onClick={() => {

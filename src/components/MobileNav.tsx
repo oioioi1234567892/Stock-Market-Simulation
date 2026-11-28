@@ -1,5 +1,5 @@
 import React from 'react';
-import { CandlestickChart, PlayCircle, Bookmark, Sparkles, Scale } from 'lucide-react';
+import { CandlestickChart, PlayCircle, Bookmark, Sparkles } from 'lucide-react';
 
 export type ActiveMobileTab = 'chart' | 'backtest' | 'fundamentals' | 'margin' | 'watchlist';
 
@@ -51,8 +51,8 @@ export const MobileNav: React.FC<MobileNavProps> = ({ activeTab, onChangeTab, wa
           activeTab === 'margin' ? 'text-amber-400 font-bold' : 'text-slate-400 hover:text-slate-200'
         }`}
       >
-        <Scale size={17} className={activeTab === 'margin' ? 'text-amber-400 stroke-[2.5]' : ''} />
-        <span className="text-[10px] mt-0.5 tracking-tight font-medium">籌碼維持率</span>
+        <CandlestickChart size={17} className={activeTab === 'margin' ? 'text-amber-400 stroke-[2.5]' : ''} />
+        <span className="text-[10px] mt-0.5 tracking-tight font-medium">大盤籌碼</span>
       </button>
 
       <button
