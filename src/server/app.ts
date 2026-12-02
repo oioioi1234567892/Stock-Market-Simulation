@@ -2652,6 +2652,157 @@ async function getLiveTwseInstitutional30d(forceRefresh: boolean = false): Promi
   return sorted;
 }
 
+interface TwseMisTaiexTick {
+  date: string;
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  turnoverYi: number;
+  isMarketOpen: boolean;
+  isSettled?: boolean;
+  source: string;
+}
+
+let cachedMisTaiex: { tick: TwseMisTaiexTick; timestamp: number } | null = null;
+
+function isTaiwanMarketOpenNow(): boolean {
+  const twStr = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date()); // "YYYY-MM-DD HH:mm"
+  const [datePart, timePart] = twStr.split(' ');
+  const d = new Date(`${datePart}T00:00:00Z`);
+  const day = d.getUTCDay();
+  if (day === 0 || day === 6) return false;
+  const [hh, mm] = timePart.split(':').map(Number);
+  const mins = hh * 60 + mm;
+  return mins >= 9 * 60 && mins <= 13 * 60 + 35;
+}
+
+async function getLiveTwseMisTaiex(forceRefresh = false): Promise<TwseMisTaiexTick | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedMisTaiex && now - cachedMisTaiex.timestamp < 3000) {
+    return cachedMisTaiex.tick;
+  }
+
+  try {
+    const misRes: any = await Promise.race([
+      fetch('https://mis.twse.com.tw/stock/api/getChartOhlc.jsp?ex=tse&ch=t00.tw&fqy=5', {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+      }).then((r: any) => (r.ok ? r.json() : null)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+    ]);
+
+    const item = misRes?.infoArray?.[0];
+    if (item && item.d && item.z && item.z !== '-') {
+      const rawD = String(item.d).replace(/[^0-9]/g, '');
+      const isoDate =
+        rawD.length === 8
+          ? `${rawD.slice(0, 4)}-${rawD.slice(4, 6)}-${rawD.slice(6, 8)}`
+          : new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
+
+      const close = Number(parseFloat(item.z).toFixed(2));
+      const prevClose = item.y && item.y !== '-' ? Number(parseFloat(item.y).toFixed(2)) : close;
+      const open = item.o && item.o !== '-' ? Number(parseFloat(item.o).toFixed(2)) : close;
+      const high = item.h && item.h !== '-' ? Number(parseFloat(item.h).toFixed(2)) : Math.max(open, close);
+      const low = item.l && item.l !== '-' ? Number(parseFloat(item.l).toFixed(2)) : Math.min(open, close);
+      const vMillion = item.v && item.v !== '-' ? parseFloat(item.v) : 0;
+      const turnoverYi = !isNaN(vMillion) && vMillion > 0 ? Number((vMillion / 100).toFixed(2)) : 0;
+
+      if (!isNaN(close) && close > 0) {
+        const change = Number((close - prevClose).toFixed(2));
+        const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+        const tick: TwseMisTaiexTick = {
+          date: isoDate,
+          time: String(item.t || '').trim() || '13:30:00',
+          open,
+          high: Math.max(high, open, close),
+          low: Math.min(low, open, close),
+          close,
+          prevClose,
+          change,
+          changePct,
+          turnoverYi,
+          isMarketOpen: isTaiwanMarketOpenNow(),
+          source: 'TWSE MIS 即時行情 (t00.tw)',
+        };
+        cachedMisTaiex = { tick, timestamp: now };
+        return tick;
+      }
+    }
+  } catch (_) {}
+
+  // Fallback to Yahoo ^TWII quote if MIS fails transiently
+  try {
+    const liveQ: any = await Promise.race([
+      yahooFinance.quote('^TWII'),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+    ]);
+    if (liveQ && liveQ.regularMarketPrice) {
+      const liveDate = liveQ.regularMarketTime
+        ? new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date(liveQ.regularMarketTime))
+        : new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
+      const close = Number(liveQ.regularMarketPrice.toFixed(2));
+      const prevClose = liveQ.regularMarketPreviousClose ? Number(liveQ.regularMarketPreviousClose.toFixed(2)) : close;
+      const open = liveQ.regularMarketOpen ? Number(liveQ.regularMarketOpen.toFixed(2)) : close;
+      const high = liveQ.regularMarketDayHigh ? Number(liveQ.regularMarketDayHigh.toFixed(2)) : Math.max(open, close);
+      const low = liveQ.regularMarketDayLow ? Number(liveQ.regularMarketDayLow.toFixed(2)) : Math.min(open, close);
+      const change = Number((close - prevClose).toFixed(2));
+      const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+      const tick: TwseMisTaiexTick = {
+        date: liveDate,
+        time: liveQ.regularMarketTime
+          ? new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(liveQ.regularMarketTime))
+          : '13:30:00',
+        open,
+        high,
+        low,
+        close,
+        prevClose,
+        change,
+        changePct,
+        turnoverYi: 0,
+        isMarketOpen: isTaiwanMarketOpenNow(),
+        source: 'Yahoo Finance (^TWII)',
+      };
+      cachedMisTaiex = { tick, timestamp: now };
+      return tick;
+    }
+  } catch (_) {}
+
+  return cachedMisTaiex?.tick || null;
+}
+
+app.get('/api/stocks/twse/taiex-live', async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const tick = await getLiveTwseMisTaiex(true);
+    if (!tick) {
+      return res.status(503).json({ error: '無法取得加權指數即時報價' });
+    }
+    const fmtItem = cachedFmtqikMap.get(tick.date);
+    if (fmtItem) {
+      tick.close = fmtItem.close;
+      tick.change = fmtItem.change;
+      tick.turnoverYi = fmtItem.turnoverYi;
+      tick.isSettled = true;
+    }
+    res.json(tick);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) => {
   try {
     const range = (req.query.range as string) || '1y';
@@ -2660,17 +2811,17 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
 
     if (!isRefresh) {
       const cached = cachedMarketOverviewMap.get(cacheKey);
-      if (cached && Date.now() - cached.timestamp < 30000) {
+      if (cached && Date.now() - cached.timestamp < 10000) {
         return res.json(cached.data);
       }
     }
 
-    // 1. 平行抓取加權指數 (^TWII) 日K線、TWSE 官方每日交易金額 (FMTQIK)、台幣兌美元匯率 (TWD=X) K線、微台散戶留倉 (TMF)、三大法人 30 日買賣超 (BFI82U)
+    // 1. 平行抓取加權指數 (^TWII) 日K線、TWSE MIS 即時盤中點位與成交金額、TWSE FMTQIK 官方日結算、台幣兌美元匯率 (TWD=X) K線、微台散戶留倉 (TMF)、三大法人 30 日買賣超 (BFI82U)
     const now = new Date();
     const twoYearsAgo = new Date();
     twoYearsAgo.setFullYear(now.getFullYear() - 2);
 
-    const [chartRes, liveTaifex, fmtqikMap, usdTwdData, institutional30d] = await Promise.all([
+    const [chartRes, liveMis, liveTaifex, fmtqikMap, usdTwdData, institutional30d] = await Promise.all([
       Promise.race([
         yahooFinance.chart('^TWII', {
           period1: twoYearsAgo.toISOString().split('T')[0],
@@ -2678,6 +2829,7 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
         }),
         new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Yahoo ^TWII timeout')), 6000)),
       ]),
+      getLiveTwseMisTaiex(isRefresh),
       getLiveTaifexRetailData(isRefresh),
       getLiveTwseFmtqik(isRefresh),
       getLiveUsdTwdCandles(isRefresh),
@@ -2728,7 +2880,7 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
       }
     }
 
-    // 補充 TWSE 官方 FMTQIK 存在但 Yahoo 走勢未包含之交易日（如最新交易日）
+    // 補充 TWSE 官方 FMTQIK 存在但 Yahoo 走勢未包含之交易日（如最新結算交易日）
     const existingDates = new Set(rawQuotes.map(q => q.date));
     for (const [fmtDate, fmtItem] of fmtqikMap.entries()) {
       if (!existingDates.has(fmtDate)) {
@@ -2742,6 +2894,33 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
           officialChange: fmtItem.change,
         });
         existingDates.add(fmtDate);
+      }
+    }
+
+    // 同步縫合 TWSE MIS 當日即時盤中 K線（開/高/低/現價）與官方即時累計成交金額 (億元)
+    if (liveMis) {
+      const fmtToday = fmtqikMap.get(liveMis.date);
+      const target = rawQuotes.find(q => q.date === liveMis.date);
+      if (target) {
+        target.open = liveMis.open;
+        target.high = Math.max(target.high, liveMis.high);
+        target.low = Math.min(target.low, liveMis.low);
+        if (!fmtToday) {
+          target.close = liveMis.close;
+          target.turnoverYi = liveMis.turnoverYi > 0 ? liveMis.turnoverYi : target.turnoverYi;
+          target.officialChange = liveMis.change;
+        }
+      } else if (!fmtToday) {
+        rawQuotes.push({
+          date: liveMis.date,
+          open: liveMis.open,
+          high: liveMis.high,
+          low: liveMis.low,
+          close: liveMis.close,
+          turnoverYi: liveMis.turnoverYi,
+          officialChange: liveMis.change,
+        });
+        existingDates.add(liveMis.date);
       }
     }
 
@@ -2759,23 +2938,6 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
       }
     }
     uniqueQuotes.sort((a, b) => a.date.localeCompare(b.date));
-
-    // 嘗試從 Yahoo Finance quote 獲得最新盤中即時行情（限當日盤中更新，不覆蓋已收盤之官方點位）
-    try {
-      const liveQ = await Promise.race([
-        yahooFinance.quote('^TWII'),
-        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Live quote timeout')), 2500)),
-      ]);
-      if (liveQ && liveQ.regularMarketPrice && uniqueQuotes.length > 0) {
-        const liveDate = liveQ.regularMarketTime ? new Date(liveQ.regularMarketTime).toISOString().split('T')[0] : '';
-        const target = liveDate ? uniqueQuotes.find(q => q.date === liveDate) : null;
-        if (target && !fmtqikMap.has(target.date)) {
-          target.close = Number(liveQ.regularMarketPrice.toFixed(2));
-          if (liveQ.regularMarketDayHigh) target.high = Math.max(target.high, Number(liveQ.regularMarketDayHigh.toFixed(2)));
-          if (liveQ.regularMarketDayLow) target.low = Math.min(target.low, Number(liveQ.regularMarketDayLow.toFixed(2)));
-        }
-      }
-    } catch (_) {}
 
     const fullSeries: any[] = [];
     const totalCount = uniqueQuotes.length;
@@ -2876,7 +3038,7 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
       changePct: 0,
     };
 
-    // 成交金額統計 (過濾掉盤中尚未公布 0 值計算 5 日均量)
+    // 成交金額統計 (過濾掉 0 值計算 5 日均量)
     const validTurnovers = displaySeries.filter((s: any) => s.taiexTurnoverYi > 0);
     const latestTurnoverItem = validTurnovers[validTurnovers.length - 1];
     const prevTurnoverItem = validTurnovers.length > 1 ? validTurnovers[validTurnovers.length - 2] : latestTurnoverItem;
@@ -2951,7 +3113,7 @@ app.get('/api/stocks/twse/market-overview', async (req: Request, res: Response) 
       retailSignalLabel,
       retailSignalDesc,
       retailSignalBadgeColor,
-      dataSource: '臺灣證券交易所 (TWSE FMTQIK/BFI82U) + 期交所 (TAIFEX TMF) + Yahoo 外匯 (USD/TWD)',
+      dataSource: '臺灣證券交易所 (TWSE MIS / FMTQIK / BFI82U) + 期交所 (TAIFEX TMF) + Yahoo 外匯 (USD/TWD)',
       isRealData: true,
       series: displaySeries,
       usdTwdSeries: displayFxSeries,

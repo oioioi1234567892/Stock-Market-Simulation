@@ -358,6 +358,22 @@ export interface MarketMarginSummary {
   institutional30d?: DailyMarketInstitutionalMoney[];
 }
 
+export interface LiveTaiexTick {
+  date: string; // YYYY-MM-DD
+  time: string; // HH:mm:ss (TWSE MIS)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  turnoverYi: number; // Real-time official cumulative turnover in 億元
+  isMarketOpen: boolean;
+  isSettled?: boolean;
+  source: string;
+}
+
 export interface InstitutionalDailyRecord {
   date: string; // YYYY-MM-DD
   foreignNetLots: number; // 外資買賣超 (張)

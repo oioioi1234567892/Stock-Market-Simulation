@@ -5,7 +5,7 @@ import {
   DailyFxCandlePoint,
   DailyMarketInstitutionalMoney,
 } from '../types/stock.ts';
-import { fetchMarketMarginMaintenance } from '../services/api.ts';
+import { fetchMarketMarginMaintenance, fetchLiveTaiexRealtime } from '../services/api.ts';
 import {
   TrendingUp,
   TrendingDown,
@@ -18,13 +18,15 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Radio,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 
 interface MarketMarginMaintenanceProps {
   onSelectStock?: (symbol: string, name: string) => void;
 }
 
-type TimeRange = '1mo' | '3mo' | '6mo' | '1y' | '2y';
 type InstParty = 'total' | 'foreign' | 'trust' | 'dealer';
 type PartyKey = 'foreign' | 'trust' | 'dealer';
 
@@ -38,7 +40,6 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
   const [data, setData] = useState<MarketMarginSummary | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
-  const [timeRange, setTimeRange] = useState<TimeRange>('1y');
   const [error, setError] = useState<string | null>(null);
 
   // Section anchor references for fast mobile navigation
@@ -46,9 +47,28 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
   const fxSectionRef = useRef<HTMLDivElement>(null);
   const retailSectionRef = useRef<HTMLDivElement>(null);
 
-  // Hover / Touch tracking for TAIEX K-line + Turnover chart
+  // Hover / Touch / Zoom / Pan / Long-Press Lock state for TAIEX K-line + Turnover chart (matches InteractiveChart.tsx)
+  const [taiexVisibleCount, setTaiexVisibleCount] = useState<number>(75);
+  const [taiexOffsetRight, setTaiexOffsetRight] = useState<number>(0);
   const [taiexHoverIndex, setTaiexHoverIndex] = useState<number | null>(null);
+  const [isTaiexCrosshairLocked, setIsTaiexCrosshairLocked] = useState<boolean>(false);
+  const [taiexLongPressRing, setTaiexLongPressRing] = useState<{
+    x: number;
+    y: number;
+    progress: number;
+    exiting: boolean;
+  } | null>(null);
+  const [isTaiexFullscreen, setIsTaiexFullscreen] = useState<boolean>(false);
   const taiexChartSvgRef = useRef<SVGSVGElement>(null);
+
+  const isTaiexCrosshairLockedRef = useRef<boolean>(false);
+  useEffect(() => {
+    isTaiexCrosshairLockedRef.current = isTaiexCrosshairLocked;
+  }, [isTaiexCrosshairLocked]);
+
+  const taiexIsDraggingRef = useRef<boolean>(false);
+  const taiexStartXRef = useRef<number>(0);
+  const taiexStartOffsetRef = useRef<number>(0);
 
   // Hover / Touch tracking for USD/TWD FX K-line chart
   const [fxHoverIndex, setFxHoverIndex] = useState<number | null>(null);
@@ -63,16 +83,30 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
   const [activeInstDate, setActiveInstDate] = useState<string | null>(null);
   const instBarSvgRef = useRef<SVGSVGElement>(null);
 
-  const loadData = useCallback(async (range: TimeRange, forceRefresh: boolean = false) => {
+  // Real-time live polling state for TAIEX K-line & Turnover chart
+  const [isAutoLive, setIsAutoLive] = useState<boolean>(true);
+  const [liveCountdown, setLiveCountdown] = useState<number>(5);
+  const [liveTime, setLiveTime] = useState<string | null>(null);
+  const [isMarketOpenLive, setIsMarketOpenLive] = useState<boolean>(false);
+  const [liveFlashDir, setLiveFlashDir] = useState<'up' | 'down' | null>(null);
+  const [isSyncingTick, setIsSyncingTick] = useState<boolean>(false);
+  const lastLiveCloseRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+
+  const loadData = useCallback(async (forceRefresh: boolean = false) => {
     try {
       if (forceRefresh) setIsRefreshing(true);
       else setIsLoading(true);
       setError(null);
 
-      const res = await fetchMarketMarginMaintenance(range, forceRefresh);
+      const res = await fetchMarketMarginMaintenance('1y', forceRefresh);
       if (res && res.series && res.series.length > 0) {
         setData(res);
+        lastLiveCloseRef.current = res.currentTaiex;
+        setTaiexOffsetRight(0);
         setTaiexHoverIndex(null);
+        setIsTaiexCrosshairLocked(false);
+        isTaiexCrosshairLockedRef.current = false;
         setFxHoverIndex(null);
         setActiveRetailIndex(null);
       } else {
@@ -87,18 +121,180 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     }
   }, []);
 
+  const syncLiveTaiexTick = useCallback(async () => {
+    try {
+      setIsSyncingTick(true);
+      const tick = await fetchLiveTaiexRealtime();
+      if (!tick) return;
+
+      setLiveTime(tick.time);
+      setIsMarketOpenLive(Boolean(tick.isMarketOpen && !tick.isSettled));
+
+      const prevTrackedClose = lastLiveCloseRef.current;
+      if (prevTrackedClose !== null && tick.close !== prevTrackedClose) {
+        setLiveFlashDir(tick.close > prevTrackedClose ? 'up' : 'down');
+        if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = window.setTimeout(() => setLiveFlashDir(null), 900);
+      }
+      lastLiveCloseRef.current = tick.close;
+
+      setData((prevData) => {
+        if (!prevData || !prevData.series || prevData.series.length === 0) return prevData;
+
+        const nextSeries = [...prevData.series];
+        const lastIdx = nextSeries.length - 1;
+        const lastPt = nextSeries[lastIdx];
+
+        let updatedLastPt: DailyMarketMarginPoint;
+        if (lastPt.date === tick.date) {
+          updatedLastPt = {
+            ...lastPt,
+            taiexOpen: tick.open || lastPt.taiexOpen,
+            taiexHigh: Math.max(lastPt.taiexHigh, tick.high),
+            taiexLow: lastPt.taiexLow > 0 ? Math.min(lastPt.taiexLow, tick.low) : tick.low,
+            taiexClose: tick.close,
+            taiexChange: tick.change,
+            taiexChangePct: tick.changePct,
+            taiexTurnoverYi: tick.turnoverYi > 0 ? tick.turnoverYi : lastPt.taiexTurnoverYi,
+          };
+          nextSeries[lastIdx] = updatedLastPt;
+        } else if (tick.date > lastPt.date) {
+          updatedLastPt = {
+            date: tick.date,
+            taiexOpen: tick.open,
+            taiexHigh: tick.high,
+            taiexLow: tick.low,
+            taiexClose: tick.close,
+            taiexChange: tick.change,
+            taiexChangePct: tick.changePct,
+            taiexTurnoverYi: tick.turnoverYi,
+            retailRatio: lastPt.retailRatio,
+            retailLong: lastPt.retailLong,
+            retailShort: lastPt.retailShort,
+            retailNet: lastPt.retailNet,
+            retailTotalOI: lastPt.retailTotalOI,
+          };
+          nextSeries.push(updatedLastPt);
+        } else {
+          return prevData;
+        }
+
+        // Recalculate MA5 & MA20 for the updated latest candle
+        const idxNow = nextSeries.length - 1;
+        const sub5 = nextSeries.slice(Math.max(0, idxNow - 4), idxNow + 1);
+        const sub20 = nextSeries.slice(Math.max(0, idxNow - 19), idxNow + 1);
+        nextSeries[idxNow] = {
+          ...nextSeries[idxNow],
+          taiexMa5: Number((sub5.reduce((s, p) => s + p.taiexClose, 0) / sub5.length).toFixed(2)),
+          taiexMa20: Number((sub20.reduce((s, p) => s + p.taiexClose, 0) / sub20.length).toFixed(2)),
+        };
+
+        const validTurnovers = nextSeries.filter((s) => s.taiexTurnoverYi > 0);
+        const latestT = validTurnovers[validTurnovers.length - 1];
+        const prevT = validTurnovers.length > 1 ? validTurnovers[validTurnovers.length - 2] : latestT;
+        const currentTurnoverYi = latestT ? latestT.taiexTurnoverYi : prevData.currentTurnoverYi;
+        const turnoverChangeYi =
+          latestT && prevT
+            ? Number((latestT.taiexTurnoverYi - prevT.taiexTurnoverYi).toFixed(2))
+            : prevData.turnoverChangeYi;
+        const last5T = validTurnovers.slice(-5);
+        const avg5dTurnoverYi =
+          last5T.length > 0
+            ? Number((last5T.reduce((sum, s) => sum + s.taiexTurnoverYi, 0) / last5T.length).toFixed(2))
+            : prevData.avg5dTurnoverYi;
+
+        return {
+          ...prevData,
+          latestDate: nextSeries[idxNow].date,
+          currentTaiex: tick.close,
+          taiexChange: tick.change,
+          taiexChangePct: tick.changePct,
+          currentTurnoverYi,
+          turnoverChangeYi,
+          avg5dTurnoverYi,
+          series: nextSeries,
+        };
+      });
+    } finally {
+      setIsSyncingTick(false);
+    }
+  }, []);
+
   useEffect(() => {
-    loadData(timeRange);
-  }, [timeRange, loadData]);
+    loadData();
+  }, [loadData]);
+
+  // Initial sync of TWSE MIS real-time tick once market-overview data finishes loading
+  useEffect(() => {
+    if (!isLoading && data && !liveTime) {
+      syncLiveTaiexTick();
+    }
+  }, [isLoading, data, liveTime, syncLiveTaiexTick]);
+
+  // Real-time 5-second auto-update loop for TAIEX K-line & turnover chart
+  useEffect(() => {
+    if (!isAutoLive || isLoading) return;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setLiveCountdown((prev) => {
+        if (prev <= 1) {
+          syncLiveTaiexTick();
+          return 5;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isAutoLive, isLoading, syncLiveTaiexTick]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  // Visible window slice for TAIEX K-line & Turnover Chart (mirrors InteractiveChart.tsx)
+  const taiexWindow = useMemo(() => {
+    const full = data?.series || [];
+    const total = full.length;
+    if (total === 0) {
+      return {
+        visibleSeries: [] as DailyMarketMarginPoint[],
+        total: 0,
+        clampedVisible: 0,
+        clampedOffset: 0,
+        isLatestVisible: true,
+      };
+    }
+    const minVis = Math.min(15, total);
+    const clampedVisible = Math.max(minVis, Math.min(total, taiexVisibleCount));
+    const maxOffset = Math.max(0, total - clampedVisible);
+    const clampedOffset = Math.max(0, Math.min(maxOffset, taiexOffsetRight));
+    const end = total - clampedOffset;
+    const start = Math.max(0, end - clampedVisible);
+    return {
+      visibleSeries: full.slice(start, end),
+      total,
+      clampedVisible,
+      clampedOffset,
+      isLatestVisible: end === total,
+    };
+  }, [data, taiexVisibleCount, taiexOffsetRight]);
+
+  const taiexVisibleSeries = taiexWindow.visibleSeries;
+  const taiexTotalBars = taiexWindow.total;
+  const taiexClampedVisible = taiexWindow.clampedVisible;
+  const taiexClampedOffset = taiexWindow.clampedOffset;
 
   // Active point for TAIEX K-line & Turnover Chart
   const activeTaiexPoint: DailyMarketMarginPoint | null = useMemo(() => {
-    if (!data || !data.series || data.series.length === 0) return null;
-    if (taiexHoverIndex !== null && data.series[taiexHoverIndex]) {
-      return data.series[taiexHoverIndex];
+    if (taiexVisibleSeries.length === 0) return null;
+    if (taiexHoverIndex !== null) {
+      const safeIdx = Math.min(taiexVisibleSeries.length - 1, Math.max(0, taiexHoverIndex));
+      return taiexVisibleSeries[safeIdx];
     }
-    return data.series[data.series.length - 1];
-  }, [data, taiexHoverIndex]);
+    return taiexVisibleSeries[taiexVisibleSeries.length - 1];
+  }, [taiexVisibleSeries, taiexHoverIndex]);
 
   // Active point for USD/TWD FX K-line Chart
   const activeFxPoint: DailyFxCandlePoint | null = useMemo(() => {
@@ -119,11 +315,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     return data.series[data.series.length - 1];
   }, [data, activeRetailIndex]);
 
-  // Chart metrics for TAIEX K-Line & Turnover Chart
+  // Chart metrics for TAIEX K-Line & Turnover Chart (dynamically scaled to visible slice)
   const taiexChartMetrics = useMemo(() => {
-    if (!data || !data.series || data.series.length < 2) return null;
+    if (taiexVisibleSeries.length < 2) return null;
 
-    const series = data.series;
+    const series = taiexVisibleSeries;
     const count = series.length;
     const lows = series.map((s) => s.taiexLow || s.taiexClose);
     const highs = series.map((s) => s.taiexHigh || s.taiexClose);
@@ -145,7 +341,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       minPrice,
       maxPrice,
     };
-  }, [data]);
+  }, [taiexVisibleSeries]);
 
   // Chart metrics for USD/TWD FX K-Line Chart
   const fxChartMetrics = useMemo(() => {
@@ -256,23 +452,405 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     setActiveInstDate(institutional30d[clamped].date);
   };
 
-  // Pointer tracking for TAIEX K-line + Turnover chart
-  const handleTaiexPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!taiexChartSvgRef.current || !data || !data.series || data.series.length === 0) return;
-    const rect = taiexChartSvgRef.current.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
+  // Sync refs for TAIEX SVG gesture & wheel listeners (exact InteractiveChart.tsx interaction model)
+  const taiexVisibleLenRef = useRef<number>(taiexVisibleSeries.length);
+  const taiexTotalBarsRef = useRef<number>(taiexTotalBars);
+  const taiexClampedVisibleRef = useRef<number>(taiexClampedVisible);
+  const taiexClampedOffsetRef = useRef<number>(taiexClampedOffset);
+
+  useEffect(() => {
+    taiexVisibleLenRef.current = taiexVisibleSeries.length;
+    taiexTotalBarsRef.current = taiexTotalBars;
+    taiexClampedVisibleRef.current = taiexClampedVisible;
+    taiexClampedOffsetRef.current = taiexClampedOffset;
+  }, [taiexVisibleSeries.length, taiexTotalBars, taiexClampedVisible, taiexClampedOffset]);
+
+  const taiexLongPressRef = useRef<{
+    timerId: ReturnType<typeof setTimeout> | null;
+    rafId: number | null;
+    startX: number;
+    startY: number;
+    svgX: number;
+    svgY: number;
+    startTime: number;
+    pointerId: number | null;
+    triggered: boolean;
+    moved: boolean;
+  }>({
+    timerId: null,
+    rafId: null,
+    startX: 0,
+    startY: 0,
+    svgX: 0,
+    svgY: 0,
+    startTime: 0,
+    pointerId: null,
+    triggered: false,
+    moved: false,
+  });
+
+  const taiexTouchStateRef = useRef<{
+    initialDistance: number;
+    initialVisibleCount: number;
+    isPinching: boolean;
+  }>({
+    initialDistance: 0,
+    initialVisibleCount: 75,
+    isPinching: false,
+  });
+
+  const cancelTaiexLongPress = useCallback(() => {
+    if (taiexLongPressRef.current.timerId) {
+      clearTimeout(taiexLongPressRef.current.timerId);
+      taiexLongPressRef.current.timerId = null;
+    }
+    if (taiexLongPressRef.current.rafId !== null) {
+      cancelAnimationFrame(taiexLongPressRef.current.rafId);
+      taiexLongPressRef.current.rafId = null;
+    }
+    taiexLongPressRef.current.pointerId = null;
+    setTaiexLongPressRing(null);
+  }, []);
+
+  useEffect(() => {
+    return () => cancelTaiexLongPress();
+  }, [cancelTaiexLongPress]);
+
+  const updateTaiexHoverFromClientX = useCallback((clientX: number) => {
+    const svg = taiexChartSvgRef.current;
+    const count = taiexVisibleLenRef.current;
+    if (!svg || count <= 0) return false;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return false;
+    const svgX = ((clientX - rect.left) / rect.width) * 900;
     const pLeft = 58;
     const pRight = 18;
     const plotW = 900 - pLeft - pRight;
-    const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
-    const targetIdx = Math.round(ratio * (data.series.length - 1));
-    setTaiexHoverIndex(Math.max(0, Math.min(data.series.length - 1, targetIdx)));
+    if (svgX >= pLeft && svgX <= pLeft + plotW) {
+      const step = plotW / count;
+      const idx = Math.floor((svgX - pLeft) / step);
+      setTaiexHoverIndex(Math.min(count - 1, Math.max(0, idx)));
+      return true;
+    }
+    return false;
+  }, []);
+
+  // Pointer interactions for TAIEX K-line + Turnover chart:
+  // Desktop hover/drag-pan vs Mobile 1.5s long-press crosshair lock mode (matches InteractiveChart.tsx)
+  const handleTaiexPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      // Multi-touch detected (e.g. second finger for pinch): abort long press
+      if (taiexLongPressRef.current.pointerId !== null && taiexLongPressRef.current.pointerId !== e.pointerId) {
+        cancelTaiexLongPress();
+        taiexIsDraggingRef.current = false;
+        return;
+      }
+
+      const svg = taiexChartSvgRef.current;
+      const rect = svg?.getBoundingClientRect();
+      const svgX = rect && rect.width ? ((e.clientX - rect.left) / rect.width) * 900 : 450;
+      const svgY = rect && rect.height ? ((e.clientY - rect.top) / rect.height) * 380 : 190;
+
+      cancelTaiexLongPress();
+      taiexLongPressRef.current.startX = e.clientX;
+      taiexLongPressRef.current.startY = e.clientY;
+      taiexLongPressRef.current.svgX = svgX;
+      taiexLongPressRef.current.svgY = svgY;
+      taiexLongPressRef.current.startTime = performance.now();
+      taiexLongPressRef.current.pointerId = e.pointerId;
+      taiexLongPressRef.current.triggered = false;
+      taiexLongPressRef.current.moved = false;
+
+      const startClientX = e.clientX;
+      const wasLocked = isTaiexCrosshairLockedRef.current;
+      const LONG_PRESS_DURATION_MS = 1500;
+      const RING_DELAY_MS = 200;
+
+      const updateRing = () => {
+        if (taiexLongPressRef.current.pointerId !== e.pointerId) return;
+        const elapsed = performance.now() - taiexLongPressRef.current.startTime;
+        if (elapsed >= RING_DELAY_MS && elapsed < LONG_PRESS_DURATION_MS) {
+          setTaiexLongPressRing({
+            x: taiexLongPressRef.current.svgX,
+            y: taiexLongPressRef.current.svgY,
+            progress: Math.min(1, (elapsed - RING_DELAY_MS) / (LONG_PRESS_DURATION_MS - RING_DELAY_MS)),
+            exiting: wasLocked,
+          });
+        }
+        if (elapsed < LONG_PRESS_DURATION_MS) {
+          taiexLongPressRef.current.rafId = requestAnimationFrame(updateRing);
+        }
+      };
+      taiexLongPressRef.current.rafId = requestAnimationFrame(updateRing);
+
+      taiexLongPressRef.current.timerId = setTimeout(() => {
+        taiexLongPressRef.current.triggered = true;
+        taiexLongPressRef.current.timerId = null;
+        if (taiexLongPressRef.current.rafId !== null) {
+          cancelAnimationFrame(taiexLongPressRef.current.rafId);
+          taiexLongPressRef.current.rafId = null;
+        }
+        setTaiexLongPressRing(null);
+        taiexIsDraggingRef.current = false;
+        taiexTouchStateRef.current.isPinching = false;
+
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try { navigator.vibrate(35); } catch (_) {}
+        }
+
+        if (isTaiexCrosshairLockedRef.current) {
+          // 再次長按1.5秒 -> 退出十字線模式，解除K線固定鎖定
+          isTaiexCrosshairLockedRef.current = false;
+          setIsTaiexCrosshairLocked(false);
+          setTaiexHoverIndex(null);
+        } else {
+          // 長按1.5秒 -> 進入十字線模式並固定K線圖不會橫移或放大
+          isTaiexCrosshairLockedRef.current = true;
+          setIsTaiexCrosshairLocked(true);
+          updateTaiexHoverFromClientX(startClientX);
+        }
+      }, LONG_PRESS_DURATION_MS);
+
+      // 十字線模式啟用時固定 K 線不橫移；未開啟十字線時可單指拖曳時間軸
+      if (isTaiexCrosshairLockedRef.current) {
+        taiexIsDraggingRef.current = false;
+      } else {
+        taiexIsDraggingRef.current = true;
+        taiexStartXRef.current = e.clientX;
+        taiexStartOffsetRef.current = taiexClampedOffsetRef.current;
+      }
+      return;
+    }
+
+    // Desktop mouse interaction
+    if (!isTaiexCrosshairLockedRef.current) {
+      taiexIsDraggingRef.current = true;
+      taiexStartXRef.current = e.clientX;
+      taiexStartOffsetRef.current = taiexClampedOffsetRef.current;
+      try {
+        (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
   };
 
-  const handleTaiexPointerLeave = () => {
-    setTaiexHoverIndex(null);
+  const handleTaiexPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = taiexChartSvgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+
+    const pLeft = 58;
+    const pRight = 18;
+    const plotW = 900 - pLeft - pRight;
+    const plotClientW = (plotW / 900) * rect.width;
+    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
+
+    if (e.pointerType === 'touch') {
+      if (taiexLongPressRef.current.pointerId === e.pointerId) {
+        const dist = Math.hypot(
+          e.clientX - taiexLongPressRef.current.startX,
+          e.clientY - taiexLongPressRef.current.startY
+        );
+        if (dist > 12) {
+          taiexLongPressRef.current.moved = true;
+          cancelTaiexLongPress();
+          taiexStartXRef.current = e.clientX;
+          taiexStartOffsetRef.current = taiexClampedOffsetRef.current;
+        } else {
+          // 手指微幅抖動（12px 內）保留給長按 1.5 秒判定，不產生圖表位移
+          return;
+        }
+      }
+
+      if (isTaiexCrosshairLockedRef.current) {
+        // 十字線鎖定模式：固定K線不橫移，手指移動僅精準移動十字準星
+        taiexIsDraggingRef.current = false;
+        if (!taiexLongPressRef.current.triggered) {
+          updateTaiexHoverFromClientX(e.clientX);
+        }
+      } else if (taiexIsDraggingRef.current && !taiexTouchStateRef.current.isPinching) {
+        // 非十字線模式：不顯示十字線，單指左右滑動可平移K線
+        const deltaX = e.clientX - taiexStartXRef.current;
+        const vis = taiexClampedVisibleRef.current || 1;
+        const stepPx = plotClientW / vis;
+        const deltaBars = Math.round(deltaX / Math.max(1, stepPx));
+        const maxOffset = Math.max(0, taiexTotalBarsRef.current - vis);
+        const newOffset = Math.max(0, Math.min(maxOffset, taiexStartOffsetRef.current + deltaBars));
+        setTaiexOffsetRight(newOffset);
+      }
+      return;
+    }
+
+    // Desktop mouse hover/drag
+    const count = taiexVisibleLenRef.current;
+    if (svgX >= pLeft && svgX <= pLeft + plotW && count > 0) {
+      const step = plotW / count;
+      const idx = Math.floor((svgX - pLeft) / step);
+      setTaiexHoverIndex(Math.min(count - 1, Math.max(0, idx)));
+    } else if (!isTaiexCrosshairLockedRef.current) {
+      setTaiexHoverIndex(null);
+    }
+
+    if (taiexIsDraggingRef.current && !isTaiexCrosshairLockedRef.current) {
+      const deltaX = e.clientX - taiexStartXRef.current;
+      const vis = taiexClampedVisibleRef.current || 1;
+      const stepPx = plotClientW / vis;
+      const deltaBars = Math.round(deltaX / Math.max(1, stepPx));
+      const maxOffset = Math.max(0, taiexTotalBarsRef.current - vis);
+      const newOffset = Math.max(0, Math.min(maxOffset, taiexStartOffsetRef.current + deltaBars));
+      setTaiexOffsetRight(newOffset);
+    }
   };
+
+  const handleTaiexPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      if (
+        isTaiexCrosshairLockedRef.current &&
+        !taiexLongPressRef.current.triggered &&
+        !taiexLongPressRef.current.moved &&
+        taiexLongPressRef.current.pointerId === e.pointerId
+      ) {
+        updateTaiexHoverFromClientX(e.clientX);
+      }
+      cancelTaiexLongPress();
+      taiexIsDraggingRef.current = false;
+      return;
+    }
+
+    taiexIsDraggingRef.current = false;
+    try {
+      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch (_) {}
+  };
+
+  const handleTaiexPointerCancel = () => {
+    cancelTaiexLongPress();
+    taiexIsDraggingRef.current = false;
+  };
+
+  const handleTaiexPointerLeave = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      cancelTaiexLongPress();
+      taiexIsDraggingRef.current = false;
+      return;
+    }
+    if (!isTaiexCrosshairLockedRef.current) {
+      setTaiexHoverIndex(null);
+    }
+  };
+
+  // Native non-passive touch listeners on TAIEX SVG for smooth two-finger pinch zoom (disabled when crosshair is locked)
+  useEffect(() => {
+    const svg = taiexChartSvgRef.current;
+    if (!svg) return;
+
+    const getTouchDistance = (t1: Touch, t2: Touch) => {
+      return Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        cancelTaiexLongPress();
+        taiexIsDraggingRef.current = false;
+      }
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        if (isTaiexCrosshairLockedRef.current) {
+          taiexTouchStateRef.current.isPinching = false;
+          return;
+        }
+        taiexTouchStateRef.current = {
+          initialDistance: getTouchDistance(e.touches[0], e.touches[1]),
+          initialVisibleCount: taiexClampedVisibleRef.current || 75,
+          isPinching: true,
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        if (isTaiexCrosshairLockedRef.current || !taiexTouchStateRef.current.isPinching) {
+          return;
+        }
+        const currentDist = getTouchDistance(e.touches[0], e.touches[1]);
+        if (taiexTouchStateRef.current.initialDistance > 0 && currentDist > 0) {
+          const total = taiexTotalBarsRef.current || 75;
+          const minVis = Math.min(15, total);
+          const ratio = currentDist / taiexTouchStateRef.current.initialDistance;
+          const targetVisible = Math.round(taiexTouchStateRef.current.initialVisibleCount / ratio);
+          const boundedVisible = Math.max(minVis, Math.min(total, targetVisible));
+          setTaiexVisibleCount(boundedVisible);
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        taiexTouchStateRef.current.isPinching = false;
+      }
+    };
+
+    svg.addEventListener('touchstart', onTouchStart, { passive: false });
+    svg.addEventListener('touchmove', onTouchMove, { passive: false });
+    svg.addEventListener('touchend', onTouchEnd, { passive: false });
+    svg.addEventListener('touchcancel', onTouchEnd, { passive: false });
+
+    return () => {
+      svg.removeEventListener('touchstart', onTouchStart);
+      svg.removeEventListener('touchmove', onTouchMove);
+      svg.removeEventListener('touchend', onTouchEnd);
+      svg.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [taiexTotalBars, isLoading, Boolean(taiexChartMetrics), cancelTaiexLongPress]);
+
+  // Native non-passive Wheel listener on TAIEX SVG for cursor-centered zoom (disabled when crosshair is locked)
+  useEffect(() => {
+    const svg = taiexChartSvgRef.current;
+    if (!svg) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (isTaiexCrosshairLockedRef.current) return;
+
+      const total = taiexTotalBarsRef.current;
+      if (total <= 2) return;
+
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * 900;
+      const pLeft = 58;
+      const plotW = 900 - pLeft - 18;
+      const mouseRatio = Math.max(0, Math.min(1, (svgX - pLeft) / Math.max(1, plotW)));
+
+      const zoomIn = e.deltaY < 0;
+      const minVis = Math.min(15, total);
+
+      setTaiexVisibleCount((prevVisible) => {
+        const clampedPrev = Math.max(minVis, Math.min(total, prevVisible));
+        const step = Math.max(2, Math.round(clampedPrev * 0.12));
+        const delta = zoomIn ? -step : step;
+        const newVisible = Math.max(minVis, Math.min(total, clampedPrev + delta));
+
+        if (newVisible !== clampedPrev && total > 0) {
+          const countDiff = newVisible - clampedPrev;
+          const shiftRight = Math.round((1 - mouseRatio) * -countDiff);
+          setTaiexOffsetRight((prevOffset) =>
+            Math.max(0, Math.min(total - newVisible, prevOffset + shiftRight))
+          );
+        }
+
+        return newVisible;
+      });
+    };
+
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      svg.removeEventListener('wheel', onWheel);
+    };
+  }, [taiexTotalBars, isLoading, Boolean(taiexChartMetrics)]);
 
   // Pointer tracking for USD/TWD K-line chart
   const handleFxPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -343,7 +921,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               </span>
             )}
             <button
-              onClick={() => loadData(timeRange, true)}
+              onClick={() => loadData(true)}
               disabled={isRefreshing || isLoading}
               className="text-[11px] sm:text-xs flex items-center gap-1.5 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-all cursor-pointer shadow-xs disabled:opacity-50 active:scale-95"
             >
@@ -477,7 +1055,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       {/* 2. 台灣加權指數日 K 線圖 & 官方交易金額 (億元) */}
       <div
         ref={taiexSectionRef}
-        className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5"
+        className={`bg-slate-900 border border-slate-800 p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5 ${
+          isTaiexFullscreen ? 'fixed inset-0 z-50 rounded-none overflow-hidden' : 'rounded-xl sm:rounded-2xl'
+        }`}
       >
         {/* Top Chart Controls & Timeframe Selector */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/60 pb-2">
@@ -511,21 +1091,55 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
             </div>
           </div>
 
-          {/* Timeframe Buttons */}
-          <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 self-start sm:self-auto shadow-inner">
-            {(['1mo', '3mo', '6mo', '1y', '2y'] as TimeRange[]).map((r) => (
-              <button
-                key={r}
-                onClick={() => setTimeRange(r)}
-                className={`px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-xs rounded-md font-semibold transition-all cursor-pointer ${
-                  timeRange === r
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {r === '1mo' ? '1月' : r === '3mo' ? '3月' : r === '6mo' ? '6月' : r === '1y' ? '1年' : '2年'}
-              </button>
-            ))}
+          {/* Live Stream Toggle & Fullscreen Toggle */}
+          <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+            <button
+              onClick={() => {
+                setIsAutoLive((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setLiveCountdown(5);
+                    syncLiveTaiexTick();
+                  }
+                  return next;
+                });
+              }}
+              title="切換加權指數與交易金額每5秒即時更新"
+              className={`flex items-center gap-1.5 px-2 py-1 text-[10px] sm:text-xs rounded-lg border font-mono font-semibold transition-all cursor-pointer active:scale-95 ${
+                isAutoLive
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Radio
+                size={12}
+                className={
+                  isSyncingTick
+                    ? 'animate-spin text-emerald-400'
+                    : isAutoLive
+                    ? 'animate-pulse text-emerald-400'
+                    : 'text-slate-500'
+                }
+              />
+              <span>
+                {isAutoLive
+                  ? `${isMarketOpenLive ? '盤中即時' : '即時同步'} ${liveCountdown}s`
+                  : '已暫停即時'}
+              </span>
+              {liveTime && (
+                <span className="text-[10px] text-slate-400 border-l border-slate-700/80 pl-1.5">
+                  {liveTime}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => setIsTaiexFullscreen((prev) => !prev)}
+              className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+              title={isTaiexFullscreen ? '退出全螢幕' : '全螢幕圖表'}
+            >
+              {isTaiexFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+            </button>
           </div>
         </div>
 
@@ -592,7 +1206,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
         )}
 
         {/* Dual-Pane Candlestick + Turnover SVG Chart */}
-        <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0.5 select-none">
+        <div className={`relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg select-none ${isTaiexFullscreen ? 'flex-1 flex flex-col min-h-0' : ''}`}>
           {isLoading ? (
             <div className="h-64 sm:h-80 lg:h-96 flex flex-col items-center justify-center gap-2 text-slate-400">
               <RefreshCw size={20} className="animate-spin text-blue-500" />
@@ -603,30 +1217,24 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               <AlertTriangle size={20} />
               <span className="text-xs">{error}</span>
             </div>
-          ) : taiexChartMetrics && data && data.series.length > 1 ? (
-            <div className="w-full">
+          ) : taiexChartMetrics && taiexVisibleSeries.length > 1 ? (
+            <div className={`w-full ${isTaiexFullscreen ? 'flex-1 min-h-0' : ''}`}>
               <svg
                 ref={taiexChartSvgRef}
                 viewBox="0 0 900 380"
-                className="w-full h-64 sm:h-80 lg:h-96 touch-none select-none cursor-crosshair"
-                onPointerDown={(e) => {
-                  try {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                  } catch (_) {}
-                  handleTaiexPointerMove(e);
-                }}
+                className={`w-full touch-none overscroll-none select-none cursor-crosshair ${
+                  isTaiexFullscreen ? 'h-full' : 'h-64 sm:h-80 lg:h-96'
+                }`}
+                onPointerDown={handleTaiexPointerDown}
                 onPointerMove={handleTaiexPointerMove}
-                onPointerUp={(e) => {
-                  try {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                  } catch (_) {}
-                }}
+                onPointerUp={handleTaiexPointerUp}
+                onPointerCancel={handleTaiexPointerCancel}
                 onPointerLeave={handleTaiexPointerLeave}
-                onPointerCancel={handleTaiexPointerLeave}
+                onContextMenu={(e) => e.preventDefault()}
               >
                 {(() => {
                   const { count, yPriceMin, yPriceMax, yTurnoverMax } = taiexChartMetrics;
-                  const series = data.series;
+                  const series = taiexVisibleSeries;
                   const pLeft = 58;
                   const pRight = 18;
                   const pTop = 20;
@@ -648,7 +1256,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                     return volBottom - ratio * volH;
                   };
 
-                  const candleW = Math.max(1.5, Math.min(10, stepW * 0.66));
+                  const candleW = Math.max(2, Math.min(18, stepW * 0.68));
 
                   let ma5D = '';
                   let ma20D = '';
@@ -666,9 +1274,24 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                     return { x: getX(idx), date: series[idx].date };
                   });
 
-                  const curIdx = taiexHoverIndex !== null ? taiexHoverIndex : count - 1;
+                  const safeHoverIdx =
+                    taiexHoverIndex !== null ? Math.min(count - 1, Math.max(0, taiexHoverIndex)) : null;
+                  const curIdx = safeHoverIdx !== null ? safeHoverIdx : count - 1;
                   const activeX = getX(curIdx);
                   const activeCloseY = getYPrice(series[curIdx].taiexClose);
+                  const lastIdx = count - 1;
+                  const isLatestVisible = taiexWindow.isLatestVisible;
+                  const livePt = series[lastIdx];
+                  const liveX = getX(lastIdx);
+                  const liveCloseY = getYPrice(livePt.taiexClose);
+                  const livePriceColor =
+                    liveFlashDir === 'up'
+                      ? '#f43f5e'
+                      : liveFlashDir === 'down'
+                      ? '#10b981'
+                      : livePt.taiexChange >= 0
+                      ? '#fb7185'
+                      : '#34d399';
 
                   return (
                     <g>
@@ -716,10 +1339,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         const yClose = getYPrice(pt.taiexClose);
                         const bodyTop = Math.min(yOpen, yClose);
                         const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
-                        const isFocused = i === curIdx;
+                        const isFocused = safeHoverIdx !== null && i === safeHoverIdx;
+                        const isLatestLive = isLatestVisible && i === lastIdx && isAutoLive;
 
                         return (
-                          <g key={pt.date} opacity={taiexHoverIndex === null || isFocused ? 1 : 0.88}>
+                          <g key={pt.date} opacity={safeHoverIdx === null || isFocused ? 1 : 0.88}>
                             <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth={isFocused ? '1.6' : '1'} />
                             <rect
                               x={cx - candleW / 2}
@@ -727,13 +1351,38 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                               width={candleW}
                               height={bodyH}
                               fill={color}
-                              stroke={isFocused ? '#ffffff' : 'none'}
-                              strokeWidth={isFocused ? '0.8' : '0'}
+                              stroke={isLatestLive && liveFlashDir ? '#ffffff' : isFocused ? '#ffffff' : 'none'}
+                              strokeWidth={isLatestLive && liveFlashDir ? '1.1' : isFocused ? '0.8' : '0'}
                               rx="0.6"
                             />
                           </g>
                         );
                       })}
+
+                      {/* Real-time Latest Price Horizontal Reference Line & Live Marker (when latest candle is in viewport) */}
+                      {isLatestVisible && (
+                        <>
+                          <line
+                            x1={pLeft}
+                            y1={liveCloseY}
+                            x2={pLeft + plotW}
+                            y2={liveCloseY}
+                            stroke={livePriceColor}
+                            strokeWidth="1"
+                            strokeDasharray="3 3"
+                            opacity="0.75"
+                          />
+                          {isAutoLive && (
+                            <g>
+                              <circle cx={liveX} cy={liveCloseY} r="4.8" fill={livePriceColor} fillOpacity="0.28">
+                                <animate attributeName="r" values="3.5;7;3.5" dur="1.8s" repeatCount="indefinite" />
+                                <animate attributeName="fill-opacity" values="0.45;0.05;0.45" dur="1.8s" repeatCount="indefinite" />
+                              </circle>
+                              <circle cx={liveX} cy={liveCloseY} r="2.6" fill={livePriceColor} stroke="#ffffff" strokeWidth="1" />
+                            </g>
+                          )}
+                        </>
+                      )}
 
                       {/* Lower Pane: Turnover Separator & Grid */}
                       <line x1={pLeft} y1={volTop - 6} x2={pLeft + plotW} y2={volTop - 6} stroke="#334155" strokeWidth="1" />
@@ -758,7 +1407,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         const color = isUp ? '#f43f5e' : '#10b981';
                         const yBar = getYVol(pt.taiexTurnoverYi);
                         const hBar = Math.max(1.5, volBottom - yBar);
-                        const isFocused = i === curIdx;
+                        const isFocused = safeHoverIdx !== null && i === safeHoverIdx;
                         return (
                           <rect
                             key={pt.date}
@@ -790,41 +1439,136 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         </text>
                       ))}
 
-                      {/* Crosshair */}
-                      <line
-                        x1={activeX}
-                        y1={pTop}
-                        x2={activeX}
-                        y2={volBottom}
-                        stroke="#94a3b8"
-                        strokeWidth="1.1"
-                        strokeDasharray="3 3"
-                        opacity="0.85"
-                      />
-                      <line
-                        x1={pLeft}
-                        y1={activeCloseY}
-                        x2={pLeft + plotW}
-                        y2={activeCloseY}
-                        stroke="#64748b"
-                        strokeWidth="0.9"
-                        strokeDasharray="2 3"
-                        opacity="0.65"
-                      />
+                      {/* Interactive Crosshair (shown on hover or when locked, identical to InteractiveChart.tsx) */}
+                      {safeHoverIdx !== null && (
+                        <g>
+                          <line
+                            x1={activeX}
+                            y1={pTop}
+                            x2={activeX}
+                            y2={volBottom}
+                            stroke="rgba(255, 255, 255, 0.45)"
+                            strokeWidth="1"
+                            strokeDasharray="3 3"
+                          />
+                          <line
+                            x1={pLeft}
+                            y1={activeCloseY}
+                            x2={pLeft + plotW}
+                            y2={activeCloseY}
+                            stroke="rgba(255, 255, 255, 0.45)"
+                            strokeWidth="0.9"
+                            strokeDasharray="3 3"
+                          />
 
-                      {/* Floating In-Chart Tooltip Capsule */}
-                      <g transform={`translate(${Math.max(pLeft + 88, Math.min(pLeft + plotW - 88, activeX))}, ${pTop + 12})`}>
-                        <rect x="-86" y="-11" width="172" height="22" rx="5" fill="#020617" fillOpacity="0.95" stroke="#334155" strokeWidth="1" />
-                        <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.8" fontWeight="bold" fontFamily="monospace">
-                          {series[curIdx].date.slice(5)} · {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].taiexTurnoverYi > 0 ? `${series[curIdx].taiexTurnoverYi}億` : '--'}
-                        </text>
-                      </g>
+                          {/* Price Tag on Left Axis */}
+                          <rect x={2} y={activeCloseY - 8} width={pLeft - 5} height={16} rx={3} fill="#2563eb" />
+                          <text
+                            x={pLeft - 6}
+                            y={activeCloseY + 3.2}
+                            textAnchor="end"
+                            fill="#ffffff"
+                            fontSize="8.5"
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {Math.round(series[curIdx].taiexClose).toLocaleString()}
+                          </text>
+
+                          {/* Date Tag on Bottom Axis */}
+                          <rect
+                            x={Math.max(pLeft, Math.min(pLeft + plotW - 56, activeX - 28))}
+                            y={volBottom + 3}
+                            width={56}
+                            height={15}
+                            rx={3}
+                            fill="#1e293b"
+                          />
+                          <text
+                            x={Math.max(pLeft + 28, Math.min(pLeft + plotW - 28, activeX))}
+                            y={volBottom + 13.5}
+                            textAnchor="middle"
+                            fill="#e2e8f0"
+                            fontSize="8.5"
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {series[curIdx].date.slice(5)}
+                          </text>
+
+                          {/* Floating In-Chart Tooltip Capsule */}
+                          <g transform={`translate(${Math.max(pLeft + 92, Math.min(pLeft + plotW - 92, activeX))}, ${pTop + 12})`}>
+                            <rect
+                              x="-90"
+                              y="-11"
+                              width="180"
+                              height="22"
+                              rx="5"
+                              fill="#020617"
+                              fillOpacity="0.95"
+                              stroke={isAutoLive && isLatestVisible && curIdx === lastIdx ? livePriceColor : '#334155'}
+                              strokeWidth="1"
+                            />
+                            <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.8" fontWeight="bold" fontFamily="monospace">
+                              {series[curIdx].date.slice(5)} · {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].taiexTurnoverYi > 0 ? `${series[curIdx].taiexTurnoverYi}億` : '--'}
+                            </text>
+                          </g>
+                        </g>
+                      )}
+
+                      {/* Mobile 1.5-second Long-Press Progress Ring */}
+                      {taiexLongPressRing && (() => {
+                        const rx = Math.max(pLeft + 24, Math.min(pLeft + plotW - 24, taiexLongPressRing.x));
+                        const ry = Math.max(24, Math.min(356, taiexLongPressRing.y));
+                        const ringR = 17;
+                        const circ = 2 * Math.PI * ringR;
+                        const dashOffset = circ * (1 - taiexLongPressRing.progress);
+                        return (
+                          <g transform={`translate(${rx}, ${ry})`} pointerEvents="none">
+                            <circle r={20} fill="rgba(15, 23, 42, 0.85)" />
+                            <circle r={ringR} fill="none" stroke="rgba(148, 163, 184, 0.35)" strokeWidth="3" />
+                            <circle
+                              r={ringR}
+                              fill="none"
+                              stroke={taiexLongPressRing.exiting ? '#fb7185' : '#f59e0b'}
+                              strokeWidth="3"
+                              strokeLinecap="round"
+                              strokeDasharray={circ}
+                              strokeDashoffset={dashOffset}
+                              transform="rotate(-90)"
+                            />
+                          </g>
+                        );
+                      })()}
                     </g>
                   );
                 })()}
               </svg>
             </div>
           ) : null}
+
+          {/* Bottom status bar for zoom & pan guidance (matches InteractiveChart.tsx) */}
+          <div className="px-3 py-1.5 bg-slate-950/90 border-t border-slate-800/80 text-[11px] text-slate-500 flex items-center justify-between">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span>滾輪/雙指縮放</span>
+              <span>·</span>
+              <span>拖曳平移歷史K線與交易金額</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => {
+                  setTaiexVisibleCount(75);
+                  setTaiexOffsetRight(0);
+                  setTaiexHoverIndex(null);
+                  setIsTaiexCrosshairLocked(false);
+                  isTaiexCrosshairLockedRef.current = false;
+                }}
+                className="text-blue-400 hover:text-blue-300 font-medium text-[11px] cursor-pointer"
+              >
+                重置視角
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

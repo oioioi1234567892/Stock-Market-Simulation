@@ -1,4 +1,4 @@
-import { StockQuote, CandleData, WatchlistItem, MarketMarginSummary } from '../types/stock.ts';
+import { StockQuote, CandleData, WatchlistItem, MarketMarginSummary, LiveTaiexTick } from '../types/stock.ts';
 import { MarketHeatmapResponse } from '../types/marketHeatmap.ts';
 import { Top300MarketCapResponse } from '../types/top300.ts';
 import { CompanyIntelReport } from '../types/companyIntel.ts';
@@ -496,6 +496,26 @@ export async function fetchMarketMarginMaintenance(
     }
   } catch (err) {
     console.warn('fetchMarketOverview network fetch error:', err);
+  }
+  return null;
+}
+
+/**
+ * 即時取得臺灣證券交易所 (TWSE MIS t00.tw) 加權指數盤中 OHLC 與累計成交金額 (億元)
+ */
+export async function fetchLiveTaiexRealtime(): Promise<LiveTaiexTick | null> {
+  try {
+    const res = await fetch(`/api/stocks/twse/taiex-live?_t=${Date.now()}`, {
+      cache: 'no-store',
+    });
+    if (res.ok && isJsonResponse(res)) {
+      const tick: LiveTaiexTick = await res.json();
+      if (tick && tick.close > 0 && tick.date) {
+        return tick;
+      }
+    }
+  } catch (err) {
+    console.warn('fetchLiveTaiexRealtime network error:', err);
   }
   return null;
 }
