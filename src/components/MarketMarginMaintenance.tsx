@@ -36,6 +36,486 @@ const PARTY_COLORS: Record<PartyKey, { label: string; color: string }> = {
   dealer: { label: '自營商', color: '#a855f7' },
 };
 
+interface ChartSvgLayoutBox {
+  svgW: number;
+  svgH: number;
+  pLeft: number;
+  pRight: number;
+}
+
+function useSvgInteractiveChart<T>(
+  fullSeries: T[],
+  layout: ChartSvgLayoutBox,
+  isChartReady: boolean
+) {
+  const [visibleCount, setVisibleCount] = useState<number>(75);
+  const [offsetRight, setOffsetRight] = useState<number>(0);
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [isCrosshairLocked, setIsCrosshairLocked] = useState<boolean>(false);
+  const [longPressRing, setLongPressRing] = useState<{
+    x: number;
+    y: number;
+    progress: number;
+    exiting: boolean;
+  } | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  const svgRef = useRef<SVGSVGElement>(null);
+  const isCrosshairLockedRef = useRef<boolean>(false);
+  useEffect(() => {
+    isCrosshairLockedRef.current = isCrosshairLocked;
+  }, [isCrosshairLocked]);
+
+  const isDraggingRef = useRef<boolean>(false);
+  const startXRef = useRef<number>(0);
+  const startOffsetRef = useRef<number>(0);
+
+  const layoutRef = useRef(layout);
+  useEffect(() => {
+    layoutRef.current = layout;
+  }, [layout]);
+
+  const windowSlice = useMemo(() => {
+    const total = fullSeries.length;
+    if (total === 0) {
+      return {
+        visibleSeries: [] as T[],
+        total: 0,
+        clampedVisible: 0,
+        clampedOffset: 0,
+        isLatestVisible: true,
+      };
+    }
+    const minVis = Math.min(15, total);
+    const clampedVisible = Math.max(minVis, Math.min(total, visibleCount));
+    const maxOffset = Math.max(0, total - clampedVisible);
+    const clampedOffset = Math.max(0, Math.min(maxOffset, offsetRight));
+    const end = total - clampedOffset;
+    const start = Math.max(0, end - clampedVisible);
+    return {
+      visibleSeries: fullSeries.slice(start, end),
+      total,
+      clampedVisible,
+      clampedOffset,
+      isLatestVisible: end === total,
+    };
+  }, [fullSeries, visibleCount, offsetRight]);
+
+  const visibleLenRef = useRef<number>(windowSlice.visibleSeries.length);
+  const totalBarsRef = useRef<number>(windowSlice.total);
+  const clampedVisibleRef = useRef<number>(windowSlice.clampedVisible);
+  const clampedOffsetRef = useRef<number>(windowSlice.clampedOffset);
+
+  useEffect(() => {
+    visibleLenRef.current = windowSlice.visibleSeries.length;
+    totalBarsRef.current = windowSlice.total;
+    clampedVisibleRef.current = windowSlice.clampedVisible;
+    clampedOffsetRef.current = windowSlice.clampedOffset;
+  }, [windowSlice]);
+
+  const longPressRef = useRef<{
+    timerId: ReturnType<typeof setTimeout> | null;
+    rafId: number | null;
+    startX: number;
+    startY: number;
+    svgX: number;
+    svgY: number;
+    startTime: number;
+    pointerId: number | null;
+    triggered: boolean;
+    moved: boolean;
+  }>({
+    timerId: null,
+    rafId: null,
+    startX: 0,
+    startY: 0,
+    svgX: 0,
+    svgY: 0,
+    startTime: 0,
+    pointerId: null,
+    triggered: false,
+    moved: false,
+  });
+
+  const touchStateRef = useRef<{
+    initialDistance: number;
+    initialVisibleCount: number;
+    isPinching: boolean;
+  }>({
+    initialDistance: 0,
+    initialVisibleCount: 75,
+    isPinching: false,
+  });
+
+  const cancelLongPress = useCallback(() => {
+    if (longPressRef.current.timerId) {
+      clearTimeout(longPressRef.current.timerId);
+      longPressRef.current.timerId = null;
+    }
+    if (longPressRef.current.rafId !== null) {
+      cancelAnimationFrame(longPressRef.current.rafId);
+      longPressRef.current.rafId = null;
+    }
+    longPressRef.current.pointerId = null;
+    setLongPressRing(null);
+  }, []);
+
+  useEffect(() => {
+    return () => cancelLongPress();
+  }, [cancelLongPress]);
+
+  const resetViewport = useCallback(() => {
+    setVisibleCount(75);
+    setOffsetRight(0);
+    setHoverIndex(null);
+    setIsCrosshairLocked(false);
+    isCrosshairLockedRef.current = false;
+  }, []);
+
+  const resetOffsetOnly = useCallback(() => {
+    setOffsetRight(0);
+    setHoverIndex(null);
+    setIsCrosshairLocked(false);
+    isCrosshairLockedRef.current = false;
+  }, []);
+
+  const updateHoverFromClientX = useCallback((clientX: number) => {
+    const svg = svgRef.current;
+    const count = visibleLenRef.current;
+    if (!svg || count <= 0) return false;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return false;
+    const { svgW, pLeft, pRight } = layoutRef.current;
+    const svgX = ((clientX - rect.left) / rect.width) * svgW;
+    const plotW = svgW - pLeft - pRight;
+    if (svgX >= pLeft && svgX <= pLeft + plotW) {
+      const step = plotW / count;
+      const idx = Math.floor((svgX - pLeft) / step);
+      setHoverIndex(Math.min(count - 1, Math.max(0, idx)));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      if (longPressRef.current.pointerId !== null && longPressRef.current.pointerId !== e.pointerId) {
+        cancelLongPress();
+        isDraggingRef.current = false;
+        return;
+      }
+
+      const svg = svgRef.current;
+      const rect = svg?.getBoundingClientRect();
+      const { svgW, svgH } = layoutRef.current;
+      const svgX = rect && rect.width ? ((e.clientX - rect.left) / rect.width) * svgW : svgW / 2;
+      const svgY = rect && rect.height ? ((e.clientY - rect.top) / rect.height) * svgH : svgH / 2;
+
+      cancelLongPress();
+      longPressRef.current.startX = e.clientX;
+      longPressRef.current.startY = e.clientY;
+      longPressRef.current.svgX = svgX;
+      longPressRef.current.svgY = svgY;
+      longPressRef.current.startTime = performance.now();
+      longPressRef.current.pointerId = e.pointerId;
+      longPressRef.current.triggered = false;
+      longPressRef.current.moved = false;
+
+      const startClientX = e.clientX;
+      const wasLocked = isCrosshairLockedRef.current;
+      const LONG_PRESS_DURATION_MS = 1500;
+      const RING_DELAY_MS = 200;
+
+      const updateRing = () => {
+        if (longPressRef.current.pointerId !== e.pointerId) return;
+        const elapsed = performance.now() - longPressRef.current.startTime;
+        if (elapsed >= RING_DELAY_MS && elapsed < LONG_PRESS_DURATION_MS) {
+          setLongPressRing({
+            x: longPressRef.current.svgX,
+            y: longPressRef.current.svgY,
+            progress: Math.min(1, (elapsed - RING_DELAY_MS) / (LONG_PRESS_DURATION_MS - RING_DELAY_MS)),
+            exiting: wasLocked,
+          });
+        }
+        if (elapsed < LONG_PRESS_DURATION_MS) {
+          longPressRef.current.rafId = requestAnimationFrame(updateRing);
+        }
+      };
+      longPressRef.current.rafId = requestAnimationFrame(updateRing);
+
+      longPressRef.current.timerId = setTimeout(() => {
+        longPressRef.current.triggered = true;
+        longPressRef.current.timerId = null;
+        if (longPressRef.current.rafId !== null) {
+          cancelAnimationFrame(longPressRef.current.rafId);
+          longPressRef.current.rafId = null;
+        }
+        setLongPressRing(null);
+        isDraggingRef.current = false;
+        touchStateRef.current.isPinching = false;
+
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try { navigator.vibrate(35); } catch (_) {}
+        }
+
+        if (isCrosshairLockedRef.current) {
+          isCrosshairLockedRef.current = false;
+          setIsCrosshairLocked(false);
+          setHoverIndex(null);
+        } else {
+          isCrosshairLockedRef.current = true;
+          setIsCrosshairLocked(true);
+          updateHoverFromClientX(startClientX);
+        }
+      }, LONG_PRESS_DURATION_MS);
+
+      if (isCrosshairLockedRef.current) {
+        isDraggingRef.current = false;
+      } else {
+        isDraggingRef.current = true;
+        startXRef.current = e.clientX;
+        startOffsetRef.current = clampedOffsetRef.current;
+      }
+      return;
+    }
+
+    if (!isCrosshairLockedRef.current) {
+      isDraggingRef.current = true;
+      startXRef.current = e.clientX;
+      startOffsetRef.current = clampedOffsetRef.current;
+      try {
+        (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+
+    const { svgW, pLeft, pRight } = layoutRef.current;
+    const plotW = svgW - pLeft - pRight;
+    const plotClientW = (plotW / svgW) * rect.width;
+    const svgX = ((e.clientX - rect.left) / rect.width) * svgW;
+
+    if (e.pointerType === 'touch') {
+      if (longPressRef.current.pointerId === e.pointerId) {
+        const dist = Math.hypot(
+          e.clientX - longPressRef.current.startX,
+          e.clientY - longPressRef.current.startY
+        );
+        if (dist > 12) {
+          longPressRef.current.moved = true;
+          cancelLongPress();
+          startXRef.current = e.clientX;
+          startOffsetRef.current = clampedOffsetRef.current;
+        } else {
+          return;
+        }
+      }
+
+      if (isCrosshairLockedRef.current) {
+        isDraggingRef.current = false;
+        if (!longPressRef.current.triggered) {
+          updateHoverFromClientX(e.clientX);
+        }
+      } else if (isDraggingRef.current && !touchStateRef.current.isPinching) {
+        const deltaX = e.clientX - startXRef.current;
+        const vis = clampedVisibleRef.current || 1;
+        const stepPx = plotClientW / vis;
+        const deltaBars = Math.round(deltaX / Math.max(1, stepPx));
+        const maxOffset = Math.max(0, totalBarsRef.current - vis);
+        const newOffset = Math.max(0, Math.min(maxOffset, startOffsetRef.current + deltaBars));
+        setOffsetRight(newOffset);
+      }
+      return;
+    }
+
+    const count = visibleLenRef.current;
+    if (svgX >= pLeft && svgX <= pLeft + plotW && count > 0) {
+      const step = plotW / count;
+      const idx = Math.floor((svgX - pLeft) / step);
+      setHoverIndex(Math.min(count - 1, Math.max(0, idx)));
+    } else if (!isCrosshairLockedRef.current) {
+      setHoverIndex(null);
+    }
+
+    if (isDraggingRef.current && !isCrosshairLockedRef.current) {
+      const deltaX = e.clientX - startXRef.current;
+      const vis = clampedVisibleRef.current || 1;
+      const stepPx = plotClientW / vis;
+      const deltaBars = Math.round(deltaX / Math.max(1, stepPx));
+      const maxOffset = Math.max(0, totalBarsRef.current - vis);
+      const newOffset = Math.max(0, Math.min(maxOffset, startOffsetRef.current + deltaBars));
+      setOffsetRight(newOffset);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      if (
+        isCrosshairLockedRef.current &&
+        !longPressRef.current.triggered &&
+        !longPressRef.current.moved &&
+        longPressRef.current.pointerId === e.pointerId
+      ) {
+        updateHoverFromClientX(e.clientX);
+      }
+      cancelLongPress();
+      isDraggingRef.current = false;
+      return;
+    }
+
+    isDraggingRef.current = false;
+    try {
+      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch (_) {}
+  };
+
+  const handlePointerCancel = () => {
+    cancelLongPress();
+    isDraggingRef.current = false;
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch') {
+      cancelLongPress();
+      isDraggingRef.current = false;
+      return;
+    }
+    if (!isCrosshairLockedRef.current) {
+      setHoverIndex(null);
+    }
+  };
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+
+    const getTouchDistance = (t1: Touch, t2: Touch) =>
+      Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        cancelLongPress();
+        isDraggingRef.current = false;
+      }
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        if (isCrosshairLockedRef.current) {
+          touchStateRef.current.isPinching = false;
+          return;
+        }
+        touchStateRef.current = {
+          initialDistance: getTouchDistance(e.touches[0], e.touches[1]),
+          initialVisibleCount: clampedVisibleRef.current || 75,
+          isPinching: true,
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        if (isCrosshairLockedRef.current || !touchStateRef.current.isPinching) return;
+        const currentDist = getTouchDistance(e.touches[0], e.touches[1]);
+        if (touchStateRef.current.initialDistance > 0 && currentDist > 0) {
+          const total = totalBarsRef.current || 75;
+          const minVis = Math.min(15, total);
+          const ratio = currentDist / touchStateRef.current.initialDistance;
+          const targetVisible = Math.round(touchStateRef.current.initialVisibleCount / ratio);
+          const boundedVisible = Math.max(minVis, Math.min(total, targetVisible));
+          setVisibleCount(boundedVisible);
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        touchStateRef.current.isPinching = false;
+      }
+    };
+
+    svg.addEventListener('touchstart', onTouchStart, { passive: false });
+    svg.addEventListener('touchmove', onTouchMove, { passive: false });
+    svg.addEventListener('touchend', onTouchEnd, { passive: false });
+    svg.addEventListener('touchcancel', onTouchEnd, { passive: false });
+
+    return () => {
+      svg.removeEventListener('touchstart', onTouchStart);
+      svg.removeEventListener('touchmove', onTouchMove);
+      svg.removeEventListener('touchend', onTouchEnd);
+      svg.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [windowSlice.total, isChartReady, cancelLongPress]);
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (isCrosshairLockedRef.current) return;
+
+      const total = totalBarsRef.current;
+      if (total <= 2) return;
+
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const { svgW, pLeft, pRight } = layoutRef.current;
+      const svgX = ((e.clientX - rect.left) / rect.width) * svgW;
+      const plotW = svgW - pLeft - pRight;
+      const mouseRatio = Math.max(0, Math.min(1, (svgX - pLeft) / Math.max(1, plotW)));
+
+      const zoomIn = e.deltaY < 0;
+      const minVis = Math.min(15, total);
+
+      setVisibleCount((prevVisible) => {
+        const clampedPrev = Math.max(minVis, Math.min(total, prevVisible));
+        const step = Math.max(2, Math.round(clampedPrev * 0.12));
+        const delta = zoomIn ? -step : step;
+        const newVisible = Math.max(minVis, Math.min(total, clampedPrev + delta));
+
+        if (newVisible !== clampedPrev && total > 0) {
+          const countDiff = newVisible - clampedPrev;
+          const shiftRight = Math.round((1 - mouseRatio) * -countDiff);
+          setOffsetRight((prevOffset) =>
+            Math.max(0, Math.min(total - newVisible, prevOffset + shiftRight))
+          );
+        }
+
+        return newVisible;
+      });
+    };
+
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      svg.removeEventListener('wheel', onWheel);
+    };
+  }, [windowSlice.total, isChartReady]);
+
+  return {
+    svgRef,
+    visibleSeries: windowSlice.visibleSeries,
+    totalBars: windowSlice.total,
+    hoverIndex,
+    longPressRing,
+    isFullscreen,
+    setIsFullscreen,
+    resetViewport,
+    resetOffsetOnly,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handlePointerCancel,
+    handlePointerLeave,
+  };
+}
+
 export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = () => {
   const [data, setData] = useState<MarketMarginSummary | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -70,13 +550,62 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
   const taiexStartXRef = useRef<number>(0);
   const taiexStartOffsetRef = useRef<number>(0);
 
-  // Hover / Touch tracking for USD/TWD FX K-line chart
-  const [fxHoverIndex, setFxHoverIndex] = useState<number | null>(null);
-  const fxChartSvgRef = useRef<SVGSVGElement>(null);
+  // Responsive viewport detection so mobile SVGs use a tall-enough aspect & tight margins (eliminating vertical letterbox void)
+  const [isMobileChart, setIsMobileChart] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const onChange = () => setIsMobileChart(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
-  // Hover / Touch tracking for interactive crosshair on retail sentiment chart
-  const [activeRetailIndex, setActiveRetailIndex] = useState<number | null>(null);
-  const retailChartSvgRef = useRef<SVGSVGElement>(null);
+  const taiexLayout = useMemo(
+    () =>
+      isMobileChart
+        ? { svgW: 440, svgH: 280, pLeft: 44, pRight: 8, pTop: 10, priceBottom: 184, volTop: 198, volBottom: 260, fontAxis: 9.5, fontSmall: 9 }
+        : { svgW: 900, svgH: 380, pLeft: 58, pRight: 18, pTop: 20, priceBottom: 248, volTop: 264, volBottom: 352, fontAxis: 8.5, fontSmall: 8 },
+    [isMobileChart]
+  );
+
+  const fxLayout = useMemo(
+    () =>
+      isMobileChart
+        ? { svgW: 440, svgH: 215, pLeft: 42, pRight: 8, pTop: 10, pBottom: 20, fontAxis: 9.5 }
+        : { svgW: 900, svgH: 290, pLeft: 54, pRight: 18, pTop: 22, pBottom: 28, fontAxis: 8.5 },
+    [isMobileChart]
+  );
+
+  const retailLayout = useMemo(
+    () =>
+      isMobileChart
+        ? { svgW: 440, svgH: 230, pLeft: 44, pRight: 34, pTop: 10, pBottom: 20, fontAxis: 9 }
+        : { svgW: 900, svgH: 340, pLeft: 52, pRight: 44, pTop: 24, pBottom: 28, fontAxis: 8.5 },
+    [isMobileChart]
+  );
+
+  const instLayout = useMemo(
+    () =>
+      isMobileChart
+        ? { svgW: 440, svgH: 215, pLeft: 36, pRight: 8, pTop: 10, pBottom: 20, fontAxis: 9.5 }
+        : { svgW: 900, svgH: 300, pLeft: 52, pRight: 16, pTop: 18, pBottom: 26, fontAxis: 8.5 },
+    [isMobileChart]
+  );
+
+  const taiexLayoutRef = useRef(taiexLayout);
+  useEffect(() => {
+    taiexLayoutRef.current = taiexLayout;
+  }, [taiexLayout]);
+
+  const rawFxSeries = useMemo(() => data?.usdTwdSeries || [], [data]);
+  const rawRetailSeries = useMemo(() => data?.series || [], [data]);
+
+  // Zoom / Pan / Hover / Mobile 1.5s Long-Press Crosshair controllers for USD/TWD & Retail Sentiment charts
+  const fxCtrl = useSvgInteractiveChart(rawFxSeries, fxLayout, !isLoading && rawFxSeries.length > 1);
+  const retailCtrl = useSvgInteractiveChart(rawRetailSeries, retailLayout, !isLoading && rawRetailSeries.length > 1);
 
   // 30-day Institutional Net Buy/Sell Stacked Bar Chart controls
   const [instParty, setInstParty] = useState<InstParty>('total');
@@ -107,8 +636,8 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
         setTaiexHoverIndex(null);
         setIsTaiexCrosshairLocked(false);
         isTaiexCrosshairLockedRef.current = false;
-        setFxHoverIndex(null);
-        setActiveRetailIndex(null);
+        fxCtrl.resetOffsetOnly();
+        retailCtrl.resetOffsetOnly();
       } else {
         setError('未能取得大盤K線、匯率與籌碼資料，請稍候重試');
       }
@@ -298,22 +827,25 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
   // Active point for USD/TWD FX K-line Chart
   const activeFxPoint: DailyFxCandlePoint | null = useMemo(() => {
-    const fx = data?.usdTwdSeries;
-    if (!fx || fx.length === 0) return null;
-    if (fxHoverIndex !== null && fx[fxHoverIndex]) {
-      return fx[fxHoverIndex];
+    const fx = fxCtrl.visibleSeries;
+    if (fx.length === 0) return null;
+    if (fxCtrl.hoverIndex !== null) {
+      const safeIdx = Math.min(fx.length - 1, Math.max(0, fxCtrl.hoverIndex));
+      return fx[safeIdx];
     }
     return fx[fx.length - 1];
-  }, [data, fxHoverIndex]);
+  }, [fxCtrl.visibleSeries, fxCtrl.hoverIndex]);
 
   // Active point for Retail Sentiment Chart
   const activeRetailPoint: DailyMarketMarginPoint | null = useMemo(() => {
-    if (!data || !data.series || data.series.length === 0) return null;
-    if (activeRetailIndex !== null && data.series[activeRetailIndex]) {
-      return data.series[activeRetailIndex];
+    const series = retailCtrl.visibleSeries;
+    if (series.length === 0) return null;
+    if (retailCtrl.hoverIndex !== null) {
+      const safeIdx = Math.min(series.length - 1, Math.max(0, retailCtrl.hoverIndex));
+      return series[safeIdx];
     }
-    return data.series[data.series.length - 1];
-  }, [data, activeRetailIndex]);
+    return series[series.length - 1];
+  }, [retailCtrl.visibleSeries, retailCtrl.hoverIndex]);
 
   // Chart metrics for TAIEX K-Line & Turnover Chart (dynamically scaled to visible slice)
   const taiexChartMetrics = useMemo(() => {
@@ -343,10 +875,10 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     };
   }, [taiexVisibleSeries]);
 
-  // Chart metrics for USD/TWD FX K-Line Chart
+  // Chart metrics for USD/TWD FX K-Line Chart (dynamically scaled to visible zoomed slice)
   const fxChartMetrics = useMemo(() => {
-    const fx = data?.usdTwdSeries;
-    if (!fx || fx.length < 2) return null;
+    const fx = fxCtrl.visibleSeries;
+    if (fx.length < 2) return null;
 
     const count = fx.length;
     const lows = fx.map((c) => c.low);
@@ -365,13 +897,13 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       minFx,
       maxFx,
     };
-  }, [data]);
+  }, [fxCtrl.visibleSeries]);
 
-  // Chart metrics for Retail Sentiment Chart (加權指數 vs 微台散戶多空比)
+  // Chart metrics for Retail Sentiment Chart (dynamically scaled to visible zoomed slice)
   const retailChartMetrics = useMemo(() => {
-    if (!data || !data.series || data.series.length < 2) return null;
+    const series = retailCtrl.visibleSeries;
+    if (series.length < 2) return null;
 
-    const series = data.series;
     const count = series.length;
 
     const taiexValues = series.map((s) => s.taiexClose);
@@ -397,7 +929,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       minTaiex,
       maxTaiex,
     };
-  }, [data]);
+  }, [retailCtrl.visibleSeries]);
 
   const institutional30d = data?.institutional30d || [];
 
@@ -442,10 +974,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     if (!instBarSvgRef.current || institutional30d.length === 0) return;
     const rect = instBarSvgRef.current.getBoundingClientRect();
     if (!rect.width) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
-    const pLeft = 52;
-    const pRight = 16;
-    const plotW = 900 - pLeft - pRight;
+    const { svgW, pLeft, pRight } = instLayout;
+    const svgX = ((e.clientX - rect.left) / rect.width) * svgW;
+    const plotW = svgW - pLeft - pRight;
     const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
     const idx = Math.round(ratio * (institutional30d.length - 1));
     const clamped = Math.max(0, Math.min(institutional30d.length - 1, idx));
@@ -522,10 +1053,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     if (!svg || count <= 0) return false;
     const rect = svg.getBoundingClientRect();
     if (!rect.width) return false;
-    const svgX = ((clientX - rect.left) / rect.width) * 900;
-    const pLeft = 58;
-    const pRight = 18;
-    const plotW = 900 - pLeft - pRight;
+    const { svgW, pLeft, pRight } = taiexLayoutRef.current;
+    const svgX = ((clientX - rect.left) / rect.width) * svgW;
+    const plotW = svgW - pLeft - pRight;
     if (svgX >= pLeft && svgX <= pLeft + plotW) {
       const step = plotW / count;
       const idx = Math.floor((svgX - pLeft) / step);
@@ -548,8 +1078,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
       const svg = taiexChartSvgRef.current;
       const rect = svg?.getBoundingClientRect();
-      const svgX = rect && rect.width ? ((e.clientX - rect.left) / rect.width) * 900 : 450;
-      const svgY = rect && rect.height ? ((e.clientY - rect.top) / rect.height) * 380 : 190;
+      const { svgW, svgH } = taiexLayoutRef.current;
+      const svgX = rect && rect.width ? ((e.clientX - rect.left) / rect.width) * svgW : svgW / 2;
+      const svgY = rect && rect.height ? ((e.clientY - rect.top) / rect.height) * svgH : svgH / 2;
 
       cancelTaiexLongPress();
       taiexLongPressRef.current.startX = e.clientX;
@@ -639,11 +1170,10 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     const rect = svg.getBoundingClientRect();
     if (!rect.width) return;
 
-    const pLeft = 58;
-    const pRight = 18;
-    const plotW = 900 - pLeft - pRight;
-    const plotClientW = (plotW / 900) * rect.width;
-    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
+    const { svgW, pLeft, pRight } = taiexLayoutRef.current;
+    const plotW = svgW - pLeft - pRight;
+    const plotClientW = (plotW / svgW) * rect.width;
+    const svgX = ((e.clientX - rect.left) / rect.width) * svgW;
 
     if (e.pointerType === 'touch') {
       if (taiexLongPressRef.current.pointerId === e.pointerId) {
@@ -820,9 +1350,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
       const rect = svg.getBoundingClientRect();
       if (!rect.width) return;
-      const svgX = ((e.clientX - rect.left) / rect.width) * 900;
-      const pLeft = 58;
-      const plotW = 900 - pLeft - 18;
+      const { svgW, pLeft, pRight } = taiexLayoutRef.current;
+      const svgX = ((e.clientX - rect.left) / rect.width) * svgW;
+      const plotW = svgW - pLeft - pRight;
       const mouseRatio = Math.max(0, Math.min(1, (svgX - pLeft) / Math.max(1, plotW)));
 
       const zoomIn = e.deltaY < 0;
@@ -852,43 +1382,6 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
     };
   }, [taiexTotalBars, isLoading, Boolean(taiexChartMetrics)]);
 
-  // Pointer tracking for USD/TWD K-line chart
-  const handleFxPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    const fx = data?.usdTwdSeries;
-    if (!fxChartSvgRef.current || !fx || fx.length === 0) return;
-    const rect = fxChartSvgRef.current.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
-    const pLeft = 54;
-    const pRight = 18;
-    const plotW = 900 - pLeft - pRight;
-    const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
-    const targetIdx = Math.round(ratio * (fx.length - 1));
-    setFxHoverIndex(Math.max(0, Math.min(fx.length - 1, targetIdx)));
-  };
-
-  const handleFxPointerLeave = () => {
-    setFxHoverIndex(null);
-  };
-
-  // Pointer tracking for Retail Sentiment chart (optimized for mobile touch scrubbing)
-  const handleRetailPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!retailChartSvgRef.current || !data || !data.series || data.series.length === 0) return;
-    const rect = retailChartSvgRef.current.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * 900;
-    const pLeft = 48;
-    const pRight = 44;
-    const plotW = 900 - pLeft - pRight;
-    const ratio = Math.max(0, Math.min(1, (svgX - pLeft) / plotW));
-    const targetIdx = Math.round(ratio * (data.series.length - 1));
-    setActiveRetailIndex(Math.max(0, Math.min(data.series.length - 1, targetIdx)));
-  };
-
-  const handleRetailPointerLeave = () => {
-    setActiveRetailIndex(null);
-  };
-
   return (
     <div className="flex flex-col gap-2.5 sm:gap-4 animate-fadeIn pb-16 sm:pb-6">
       {/* 1. Header Banner & Live Market Metrics */}
@@ -903,14 +1396,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                 <h1 className="text-sm sm:text-lg lg:text-xl font-extrabold text-slate-100 tracking-tight">
                   台股大盤 K線 · 匯率 · 籌碼總覽
                 </h1>
-                <span className="text-[10px] sm:text-[11px] px-2 py-0.5 rounded-full font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                  <span>官方真實數據直連</span>
-                </span>
               </div>
-              <p className="text-[11px] sm:text-xs text-slate-400 mt-0.5">
-                證交所 (TWSE FMTQIK / BFI82U) 成交金額與法人 · 台幣兌美元匯率 (USD/TWD) · 期交所微台 (TMF)
-              </p>
             </div>
           </div>
 
@@ -1067,9 +1553,6 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               <h3 className="text-xs sm:text-sm lg:text-base font-extrabold text-slate-100 tracking-tight">
                 加權指數日 K 線圖 & 交易金額
               </h3>
-              <span className="text-[9px] sm:text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                TWSE 官方交易額 (億元)
-              </span>
             </div>
 
             {/* Mobile Fast Jump to FX / Retail Charts */}
@@ -1143,28 +1626,6 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
           </div>
         </div>
 
-        {/* Legend: Horizontal scrollable strip on mobile */}
-        <div className="flex items-center gap-3 sm:gap-4 text-[10px] sm:text-xs overflow-x-auto no-scrollbar bg-slate-950/70 border border-slate-800/80 px-2.5 py-1 sm:py-1.5 rounded-lg whitespace-nowrap">
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-2 h-2.5 bg-rose-500 rounded-xs inline-block" />
-            <span className="text-slate-300 font-medium">紅K 上漲</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-2 h-2.5 bg-emerald-500 rounded-xs inline-block" />
-            <span className="text-slate-300 font-medium">綠K 下跌</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-3 h-0.5 bg-amber-400 rounded-full inline-block" />
-            <span className="text-amber-300 font-medium">MA5</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-3 h-0.5 bg-sky-400 rounded-full inline-block" />
-            <span className="text-sky-300 font-medium">MA20</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0 text-slate-400 ml-auto">
-            <span>下欄柱狀：每日大盤成交金額 (億元)</span>
-          </div>
-        </div>
 
         {/* Active Inspection Crosshair Inspector Banner */}
         {activeTaiexPoint && (
@@ -1221,9 +1682,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
             <div className={`w-full ${isTaiexFullscreen ? 'flex-1 min-h-0' : ''}`}>
               <svg
                 ref={taiexChartSvgRef}
-                viewBox="0 0 900 380"
+                viewBox={`0 0 ${taiexLayout.svgW} ${taiexLayout.svgH}`}
                 className={`w-full touch-none overscroll-none select-none cursor-crosshair ${
-                  isTaiexFullscreen ? 'h-full' : 'h-64 sm:h-80 lg:h-96'
+                  isTaiexFullscreen ? 'h-full' : 'h-auto sm:h-80 lg:h-96'
                 }`}
                 onPointerDown={handleTaiexPointerDown}
                 onPointerMove={handleTaiexPointerMove}
@@ -1235,15 +1696,10 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                 {(() => {
                   const { count, yPriceMin, yPriceMax, yTurnoverMax } = taiexChartMetrics;
                   const series = taiexVisibleSeries;
-                  const pLeft = 58;
-                  const pRight = 18;
-                  const pTop = 20;
-                  const priceBottom = 248;
+                  const { svgW, svgH, pLeft, pRight, pTop, priceBottom, volTop, volBottom, fontAxis, fontSmall } = taiexLayout;
                   const priceH = priceBottom - pTop;
-                  const volTop = 264;
-                  const volBottom = 352;
                   const volH = volBottom - volTop;
-                  const plotW = 900 - pLeft - pRight;
+                  const plotW = svgW - pLeft - pRight;
 
                   const stepW = plotW / count;
                   const getX = (idx: number) => pLeft + idx * stepW + stepW / 2;
@@ -1256,7 +1712,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                     return volBottom - ratio * volH;
                   };
 
-                  const candleW = Math.max(2, Math.min(18, stepW * 0.68));
+                  const candleW = Math.max(1.8, Math.min(isMobileChart ? 12 : 18, stepW * 0.68));
 
                   let ma5D = '';
                   let ma20D = '';
@@ -1269,7 +1725,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                   });
 
                   const priceGridRatios = [0, 0.25, 0.5, 0.75, 1];
-                  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => {
+                  const xTicks = (isMobileChart ? [0, 0.33, 0.67, 1] : [0, 0.25, 0.5, 0.75, 1]).map((r) => {
                     const idx = Math.min(count - 1, Math.round(r * (count - 1)));
                     return { x: getX(idx), date: series[idx].date };
                   });
@@ -1311,11 +1767,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                               strokeDasharray={r === 0 ? 'none' : '4 4'}
                             />
                             <text
-                              x={pLeft - 6}
+                              x={pLeft - 4}
                               y={y + 3}
                               textAnchor="end"
                               fill="#94a3b8"
-                              fontSize="8.5"
+                              fontSize={fontAxis}
                               fontFamily="monospace"
                             >
                               {Math.round(val).toLocaleString()}
@@ -1374,28 +1830,28 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                           />
                           {isAutoLive && (
                             <g>
-                              <circle cx={liveX} cy={liveCloseY} r="4.8" fill={livePriceColor} fillOpacity="0.28">
-                                <animate attributeName="r" values="3.5;7;3.5" dur="1.8s" repeatCount="indefinite" />
+                              <circle cx={liveX} cy={liveCloseY} r="4.5" fill={livePriceColor} fillOpacity="0.28">
+                                <animate attributeName="r" values="3.5;6.5;3.5" dur="1.8s" repeatCount="indefinite" />
                                 <animate attributeName="fill-opacity" values="0.45;0.05;0.45" dur="1.8s" repeatCount="indefinite" />
                               </circle>
-                              <circle cx={liveX} cy={liveCloseY} r="2.6" fill={livePriceColor} stroke="#ffffff" strokeWidth="1" />
+                              <circle cx={liveX} cy={liveCloseY} r="2.4" fill={livePriceColor} stroke="#ffffff" strokeWidth="1" />
                             </g>
                           )}
                         </>
                       )}
 
                       {/* Lower Pane: Turnover Separator & Grid */}
-                      <line x1={pLeft} y1={volTop - 6} x2={pLeft + plotW} y2={volTop - 6} stroke="#334155" strokeWidth="1" />
+                      <line x1={pLeft} y1={volTop - 5} x2={pLeft + plotW} y2={volTop - 5} stroke="#334155" strokeWidth="1" />
                       <line x1={pLeft} y1={volTop + volH / 2} x2={pLeft + plotW} y2={volTop + volH / 2} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
                       <line x1={pLeft} y1={volBottom} x2={pLeft + plotW} y2={volBottom} stroke="#334155" strokeWidth="1" />
 
-                      <text x={pLeft - 6} y={volTop + 6} textAnchor="end" fill="#fbbf24" fontSize="8" fontFamily="monospace">
+                      <text x={pLeft - 4} y={volTop + 6} textAnchor="end" fill="#fbbf24" fontSize={fontSmall} fontFamily="monospace">
                         {yTurnoverMax.toLocaleString()}億
                       </text>
-                      <text x={pLeft - 6} y={volBottom} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">
+                      <text x={pLeft - 4} y={volBottom} textAnchor="end" fill="#64748b" fontSize={fontSmall} fontFamily="monospace">
                         0
                       </text>
-                      <text x={pLeft + 4} y={volTop + 7} fill="#94a3b8" fontSize="8" fontWeight="bold" fontFamily="sans-serif">
+                      <text x={pLeft + 4} y={volTop + 7} fill="#94a3b8" fontSize={fontSmall} fontWeight="bold" fontFamily="sans-serif">
                         成交金額 (億元)
                       </text>
 
@@ -1429,10 +1885,10 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         <text
                           key={i}
                           x={t.x}
-                          y={volBottom + 15}
+                          y={volBottom + 14}
                           textAnchor={i === 0 ? 'start' : i === xTicks.length - 1 ? 'end' : 'middle'}
                           fill="#64748b"
-                          fontSize="8.5"
+                          fontSize={fontAxis}
                           fontFamily="monospace"
                         >
                           {t.date.slice(5)}
@@ -1462,13 +1918,13 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                           />
 
                           {/* Price Tag on Left Axis */}
-                          <rect x={2} y={activeCloseY - 8} width={pLeft - 5} height={16} rx={3} fill="#2563eb" />
+                          <rect x={1} y={activeCloseY - 8} width={pLeft - 3} height={16} rx={3} fill="#2563eb" />
                           <text
-                            x={pLeft - 6}
+                            x={pLeft - 4}
                             y={activeCloseY + 3.2}
                             textAnchor="end"
                             fill="#ffffff"
-                            fontSize="8.5"
+                            fontSize={fontAxis}
                             fontWeight="bold"
                             fontFamily="monospace"
                           >
@@ -1477,19 +1933,19 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
                           {/* Date Tag on Bottom Axis */}
                           <rect
-                            x={Math.max(pLeft, Math.min(pLeft + plotW - 56, activeX - 28))}
-                            y={volBottom + 3}
-                            width={56}
+                            x={Math.max(pLeft, Math.min(pLeft + plotW - 52, activeX - 26))}
+                            y={volBottom + 2}
+                            width={52}
                             height={15}
                             rx={3}
                             fill="#1e293b"
                           />
                           <text
-                            x={Math.max(pLeft + 28, Math.min(pLeft + plotW - 28, activeX))}
-                            y={volBottom + 13.5}
+                            x={Math.max(pLeft + 26, Math.min(pLeft + plotW - 26, activeX))}
+                            y={volBottom + 12.5}
                             textAnchor="middle"
                             fill="#e2e8f0"
-                            fontSize="8.5"
+                            fontSize={fontAxis}
                             fontWeight="bold"
                             fontFamily="monospace"
                           >
@@ -1497,19 +1953,19 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                           </text>
 
                           {/* Floating In-Chart Tooltip Capsule */}
-                          <g transform={`translate(${Math.max(pLeft + 92, Math.min(pLeft + plotW - 92, activeX))}, ${pTop + 12})`}>
+                          <g transform={`translate(${Math.max(pLeft + 88, Math.min(pLeft + plotW - 88, activeX))}, ${pTop + 11})`}>
                             <rect
-                              x="-90"
-                              y="-11"
-                              width="180"
-                              height="22"
+                              x="-86"
+                              y="-10"
+                              width="172"
+                              height="20"
                               rx="5"
                               fill="#020617"
                               fillOpacity="0.95"
                               stroke={isAutoLive && isLatestVisible && curIdx === lastIdx ? livePriceColor : '#334155'}
                               strokeWidth="1"
                             />
-                            <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.8" fontWeight="bold" fontFamily="monospace">
+                            <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize={fontSmall} fontWeight="bold" fontFamily="monospace">
                               {series[curIdx].date.slice(5)} · {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].taiexTurnoverYi > 0 ? `${series[curIdx].taiexTurnoverYi}億` : '--'}
                             </text>
                           </g>
@@ -1518,14 +1974,14 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
                       {/* Mobile 1.5-second Long-Press Progress Ring */}
                       {taiexLongPressRing && (() => {
-                        const rx = Math.max(pLeft + 24, Math.min(pLeft + plotW - 24, taiexLongPressRing.x));
-                        const ry = Math.max(24, Math.min(356, taiexLongPressRing.y));
-                        const ringR = 17;
+                        const rx = Math.max(pLeft + 22, Math.min(pLeft + plotW - 22, taiexLongPressRing.x));
+                        const ry = Math.max(22, Math.min(svgH - 22, taiexLongPressRing.y));
+                        const ringR = isMobileChart ? 15 : 17;
                         const circ = 2 * Math.PI * ringR;
                         const dashOffset = circ * (1 - taiexLongPressRing.progress);
                         return (
                           <g transform={`translate(${rx}, ${ry})`} pointerEvents="none">
-                            <circle r={20} fill="rgba(15, 23, 42, 0.85)" />
+                            <circle r={ringR + 3} fill="rgba(15, 23, 42, 0.85)" />
                             <circle r={ringR} fill="none" stroke="rgba(148, 163, 184, 0.35)" strokeWidth="3" />
                             <circle
                               r={ringR}
@@ -1575,11 +2031,13 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
       {/* 3. 台幣兌美元匯率 (USD/TWD) 日 K 線圖 */}
       <div
         ref={fxSectionRef}
-        className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5"
+        className={`bg-slate-900 border border-slate-800 p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5 ${
+          fxCtrl.isFullscreen ? 'fixed inset-0 z-50 rounded-none overflow-hidden' : 'rounded-xl sm:rounded-2xl'
+        }`}
       >
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/60 pb-2">
-          <div className="flex items-center justify-between w-full sm:w-auto">
+          <div className="flex items-center justify-between w-full sm:w-auto gap-2">
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
               <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center justify-center shrink-0">
                 <DollarSign size={15} />
@@ -1587,41 +2045,36 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               <h3 className="text-xs sm:text-sm lg:text-base font-extrabold text-slate-100 tracking-tight">
                 台幣兌美元匯率 (USD/TWD) K線圖
               </h3>
-              <span className="text-[9px] sm:text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                Yahoo 即期匯率日K (TWD=X)
-              </span>
             </div>
 
-            {/* Mobile Fast Jump back to TAIEX Chart */}
-            <button
-              onClick={() => taiexSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
-              className="sm:hidden text-[10px] font-semibold text-blue-300 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
-            >
-              <span>大盤K線</span>
-              <ArrowUp size={11} />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Mobile Fast Jump back to TAIEX Chart */}
+              <button
+                onClick={() => taiexSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                className="sm:hidden text-[10px] font-semibold text-blue-300 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
+              >
+                <span>大盤K線</span>
+                <ArrowUp size={11} />
+              </button>
+              <button
+                onClick={() => fxCtrl.setIsFullscreen((prev) => !prev)}
+                className="sm:hidden p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+                title={fxCtrl.isFullscreen ? '退出全螢幕' : '全螢幕圖表'}
+              >
+                {fxCtrl.isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              </button>
+            </div>
           </div>
+
+          <button
+            onClick={() => fxCtrl.setIsFullscreen((prev) => !prev)}
+            className="hidden sm:inline-flex p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer self-end sm:self-auto"
+            title={fxCtrl.isFullscreen ? '退出全螢幕' : '全螢幕圖表'}
+          >
+            {fxCtrl.isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
         </div>
 
-        {/* Legend */}
-        <div className="flex items-center gap-3 sm:gap-4 text-[10px] sm:text-xs overflow-x-auto no-scrollbar bg-slate-950/70 border border-slate-800/80 px-2.5 py-1 sm:py-1.5 rounded-lg whitespace-nowrap">
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-2 h-2.5 bg-rose-500 rounded-xs inline-block" />
-            <span className="text-slate-300 font-medium">紅K 台幣貶 (美元升)</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-2 h-2.5 bg-emerald-500 rounded-xs inline-block" />
-            <span className="text-slate-300 font-medium">綠K 台幣升 (美元貶)</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-3 h-0.5 bg-amber-400 rounded-full inline-block" />
-            <span className="text-amber-300 font-medium">MA5</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-3 h-0.5 bg-sky-400 rounded-full inline-block" />
-            <span className="text-sky-300 font-medium">MA20</span>
-          </div>
-        </div>
 
         {/* Active Inspection HUD */}
         {activeFxPoint && (
@@ -1661,42 +2114,33 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
         )}
 
         {/* USD/TWD Candlestick SVG Chart */}
-        <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0.5 select-none">
+        <div className={`relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0 sm:p-0.5 select-none ${fxCtrl.isFullscreen ? 'flex-1 flex flex-col min-h-0' : ''}`}>
           {isLoading ? (
-            <div className="h-52 sm:h-68 lg:h-80 flex flex-col items-center justify-center gap-2 text-slate-400">
+            <div className="h-44 sm:h-68 lg:h-80 flex flex-col items-center justify-center gap-2 text-slate-400">
               <RefreshCw size={20} className="animate-spin text-amber-500" />
               <span className="text-xs">載入台幣兌美元匯率 K線中...</span>
             </div>
-          ) : fxChartMetrics && data && data.usdTwdSeries.length > 1 ? (
-            <div className="w-full">
+          ) : fxChartMetrics && fxCtrl.visibleSeries.length > 1 ? (
+            <div className={`w-full ${fxCtrl.isFullscreen ? 'flex-1 min-h-0' : ''}`}>
               <svg
-                ref={fxChartSvgRef}
-                viewBox="0 0 900 290"
-                className="w-full h-52 sm:h-68 lg:h-80 touch-none select-none cursor-crosshair"
-                onPointerDown={(e) => {
-                  try {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                  } catch (_) {}
-                  handleFxPointerMove(e);
-                }}
-                onPointerMove={handleFxPointerMove}
-                onPointerUp={(e) => {
-                  try {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                  } catch (_) {}
-                }}
-                onPointerLeave={handleFxPointerLeave}
-                onPointerCancel={handleFxPointerLeave}
+                ref={fxCtrl.svgRef}
+                viewBox={`0 0 ${fxLayout.svgW} ${fxLayout.svgH}`}
+                className={`w-full touch-none overscroll-none select-none cursor-crosshair ${
+                  fxCtrl.isFullscreen ? 'h-full' : 'h-auto sm:h-68 lg:h-80'
+                }`}
+                onPointerDown={fxCtrl.handlePointerDown}
+                onPointerMove={fxCtrl.handlePointerMove}
+                onPointerUp={fxCtrl.handlePointerUp}
+                onPointerCancel={fxCtrl.handlePointerCancel}
+                onPointerLeave={fxCtrl.handlePointerLeave}
+                onContextMenu={(e) => e.preventDefault()}
               >
                 {(() => {
                   const { count, yFxMin, yFxMax } = fxChartMetrics;
-                  const fxSeries = data.usdTwdSeries;
-                  const pLeft = 54;
-                  const pRight = 18;
-                  const pTop = 22;
-                  const pBottom = 28;
-                  const plotW = 900 - pLeft - pRight;
-                  const plotH = 290 - pTop - pBottom;
+                  const fxSeries = fxCtrl.visibleSeries;
+                  const { svgW, svgH, pLeft, pRight, pTop, pBottom, fontAxis } = fxLayout;
+                  const plotW = svgW - pLeft - pRight;
+                  const plotH = svgH - pTop - pBottom;
 
                   const stepW = plotW / count;
                   const getX = (idx: number) => pLeft + idx * stepW + stepW / 2;
@@ -1705,7 +2149,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                     return pTop + plotH - ratio * plotH;
                   };
 
-                  const candleW = Math.max(1.5, Math.min(9.5, stepW * 0.66));
+                  const candleW = Math.max(1.8, Math.min(isMobileChart ? 12 : 18, stepW * 0.68));
 
                   let ma5D = '';
                   let ma20D = '';
@@ -1718,12 +2162,14 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                   });
 
                   const gridRatios = [0, 0.25, 0.5, 0.75, 1];
-                  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => {
+                  const xTicks = (isMobileChart ? [0, 0.33, 0.67, 1] : [0, 0.25, 0.5, 0.75, 1]).map((r) => {
                     const idx = Math.min(count - 1, Math.round(r * (count - 1)));
                     return { x: getX(idx), date: fxSeries[idx].date };
                   });
 
-                  const curIdx = fxHoverIndex !== null ? fxHoverIndex : count - 1;
+                  const safeHoverIdx =
+                    fxCtrl.hoverIndex !== null ? Math.min(count - 1, Math.max(0, fxCtrl.hoverIndex)) : null;
+                  const curIdx = safeHoverIdx !== null ? safeHoverIdx : count - 1;
                   const activeX = getX(curIdx);
                   const activeYClose = getYFx(fxSeries[curIdx].close);
 
@@ -1744,11 +2190,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                               strokeDasharray={r === 0 ? 'none' : '4 4'}
                             />
                             <text
-                              x={pLeft - 6}
+                              x={pLeft - 4}
                               y={y + 3}
                               textAnchor="end"
                               fill="#94a3b8"
-                              fontSize="8.5"
+                              fontSize={fontAxis}
                               fontFamily="monospace"
                             >
                               {val.toFixed(2)}
@@ -1772,10 +2218,10 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         const yClose = getYFx(pt.close);
                         const bodyTop = Math.min(yOpen, yClose);
                         const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
-                        const isFocused = i === curIdx;
+                        const isFocused = safeHoverIdx !== null && i === safeHoverIdx;
 
                         return (
-                          <g key={pt.date} opacity={fxHoverIndex === null || isFocused ? 1 : 0.88}>
+                          <g key={pt.date} opacity={safeHoverIdx === null || isFocused ? 1 : 0.88}>
                             <line x1={cx} y1={yHigh} x2={cx} y2={yLow} stroke={color} strokeWidth={isFocused ? '1.6' : '1'} />
                             <rect
                               x={cx - candleW / 2}
@@ -1797,66 +2243,147 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         <text
                           key={i}
                           x={t.x}
-                          y={pTop + plotH + 16}
+                          y={pTop + plotH + 14}
                           textAnchor={i === 0 ? 'start' : i === xTicks.length - 1 ? 'end' : 'middle'}
                           fill="#64748b"
-                          fontSize="8.5"
+                          fontSize={fontAxis}
                           fontFamily="monospace"
                         >
                           {t.date.slice(5)}
                         </text>
                       ))}
 
-                      {/* Crosshair */}
-                      <line
-                        x1={activeX}
-                        y1={pTop}
-                        x2={activeX}
-                        y2={pTop + plotH}
-                        stroke="#94a3b8"
-                        strokeWidth="1.1"
-                        strokeDasharray="3 3"
-                        opacity="0.85"
-                      />
-                      <line
-                        x1={pLeft}
-                        y1={activeYClose}
-                        x2={pLeft + plotW}
-                        y2={activeYClose}
-                        stroke="#64748b"
-                        strokeWidth="0.9"
-                        strokeDasharray="2 3"
-                        opacity="0.65"
-                      />
+                      {/* Interactive Crosshair (shown on hover or when locked) */}
+                      {safeHoverIdx !== null && (
+                        <g>
+                          <line
+                            x1={activeX}
+                            y1={pTop}
+                            x2={activeX}
+                            y2={pTop + plotH}
+                            stroke="rgba(255, 255, 255, 0.45)"
+                            strokeWidth="1"
+                            strokeDasharray="3 3"
+                          />
+                          <line
+                            x1={pLeft}
+                            y1={activeYClose}
+                            x2={pLeft + plotW}
+                            y2={activeYClose}
+                            stroke="rgba(255, 255, 255, 0.45)"
+                            strokeWidth="0.9"
+                            strokeDasharray="3 3"
+                          />
 
-                      {/* Floating Capsule Tooltip */}
-                      <g transform={`translate(${Math.max(pLeft + 84, Math.min(pLeft + plotW - 84, activeX))}, ${pTop + 11})`}>
-                        <rect x="-82" y="-10" width="164" height="20" rx="4" fill="#020617" fillOpacity="0.94" stroke="#334155" strokeWidth="0.9" />
-                        <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
-                          {fxSeries[curIdx].date.slice(5)} · 收 {fxSeries[curIdx].close.toFixed(3)} ({fxSeries[curIdx].change >= 0 ? `+${fxSeries[curIdx].change.toFixed(3)}` : fxSeries[curIdx].change.toFixed(3)})
-                        </text>
-                      </g>
+                          {/* Price Tag on Left Axis */}
+                          <rect x={1} y={activeYClose - 8} width={pLeft - 3} height={16} rx={3} fill="#2563eb" />
+                          <text
+                            x={pLeft - 4}
+                            y={activeYClose + 3.2}
+                            textAnchor="end"
+                            fill="#ffffff"
+                            fontSize={fontAxis}
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {fxSeries[curIdx].close.toFixed(2)}
+                          </text>
+
+                          {/* Date Tag on Bottom Axis */}
+                          <rect
+                            x={Math.max(pLeft, Math.min(pLeft + plotW - 52, activeX - 26))}
+                            y={pTop + plotH + 2}
+                            width={52}
+                            height={15}
+                            rx={3}
+                            fill="#1e293b"
+                          />
+                          <text
+                            x={Math.max(pLeft + 26, Math.min(pLeft + plotW - 26, activeX))}
+                            y={pTop + plotH + 12.5}
+                            textAnchor="middle"
+                            fill="#e2e8f0"
+                            fontSize={fontAxis}
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {fxSeries[curIdx].date.slice(5)}
+                          </text>
+
+                          {/* Floating Capsule Tooltip */}
+                          <g transform={`translate(${Math.max(pLeft + 84, Math.min(pLeft + plotW - 84, activeX))}, ${pTop + 10})`}>
+                            <rect x="-82" y="-9.5" width="164" height="19" rx="4" fill="#020617" fillOpacity="0.94" stroke="#334155" strokeWidth="0.9" />
+                            <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
+                              {fxSeries[curIdx].date.slice(5)} · 收 {fxSeries[curIdx].close.toFixed(3)} ({fxSeries[curIdx].change >= 0 ? `+${fxSeries[curIdx].change.toFixed(3)}` : fxSeries[curIdx].change.toFixed(3)})
+                            </text>
+                          </g>
+                        </g>
+                      )}
+
+                      {/* Mobile 1.5-second Long-Press Progress Ring */}
+                      {fxCtrl.longPressRing && (() => {
+                        const rx = Math.max(pLeft + 22, Math.min(pLeft + plotW - 22, fxCtrl.longPressRing.x));
+                        const ry = Math.max(22, Math.min(svgH - 22, fxCtrl.longPressRing.y));
+                        const ringR = isMobileChart ? 15 : 17;
+                        const circ = 2 * Math.PI * ringR;
+                        const dashOffset = circ * (1 - fxCtrl.longPressRing.progress);
+                        return (
+                          <g transform={`translate(${rx}, ${ry})`} pointerEvents="none">
+                            <circle r={ringR + 3} fill="rgba(15, 23, 42, 0.85)" />
+                            <circle r={ringR} fill="none" stroke="rgba(148, 163, 184, 0.35)" strokeWidth="3" />
+                            <circle
+                              r={ringR}
+                              fill="none"
+                              stroke={fxCtrl.longPressRing.exiting ? '#fb7185' : '#f59e0b'}
+                              strokeWidth="3"
+                              strokeLinecap="round"
+                              strokeDasharray={circ}
+                              strokeDashoffset={dashOffset}
+                              transform="rotate(-90)"
+                            />
+                          </g>
+                        );
+                      })()}
                     </g>
                   );
                 })()}
               </svg>
             </div>
           ) : (
-            <div className="h-52 sm:h-68 lg:h-80 flex items-center justify-center text-xs text-slate-400">
+            <div className="h-44 sm:h-68 lg:h-80 flex items-center justify-center text-xs text-slate-400">
               暫無台幣兌美元匯率 K線資料
             </div>
           )}
+
+          {/* Bottom status bar for zoom & pan guidance */}
+          <div className="px-3 py-1.5 bg-slate-950/90 border-t border-slate-800/80 text-[11px] text-slate-500 flex items-center justify-between">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span>滾輪/雙指縮放</span>
+              <span>·</span>
+              <span>拖曳平移歷史匯率K線</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={fxCtrl.resetViewport}
+                className="text-blue-400 hover:text-blue-300 font-medium text-[11px] cursor-pointer"
+              >
+                重置視角
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
       {/* 4. 台灣加權指數 & 微型臺指期貨 (微台 TMF) 散戶多空比 · 同步雙軸走勢圖 */}
       <div
         ref={retailSectionRef}
-        className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5"
+        className={`bg-slate-900 border border-slate-800 p-2.5 sm:p-4 shadow-xl flex flex-col gap-2 sm:gap-2.5 ${
+          retailCtrl.isFullscreen ? 'fixed inset-0 z-50 rounded-none overflow-hidden' : 'rounded-xl sm:rounded-2xl'
+        }`}
       >
         {/* Header & Signal Summary */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/60 pb-2">
-          <div className="flex items-center justify-between w-full sm:w-auto">
+          <div className="flex items-center justify-between w-full sm:w-auto gap-2">
             <div className="flex items-center gap-1.5 sm:gap-2">
               <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-purple-500/20 text-purple-400 border border-purple-500/30 flex items-center justify-center shrink-0">
                 <Users size={15} />
@@ -1866,51 +2393,38 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                   <h3 className="text-xs sm:text-sm lg:text-base font-extrabold text-slate-100 tracking-tight">
                     加權指數 & 微台散戶多空比
                   </h3>
-                  <span className="text-[9px] sm:text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">
-                    期交所官方微台 (TMF) 真實籌碼
-                  </span>
                 </div>
               </div>
             </div>
 
-            {/* Mobile Fast Jump to TAIEX K-line Chart */}
-            <button
-              onClick={() => taiexSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
-              className="sm:hidden text-[10px] font-semibold text-blue-300 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
-            >
-              <span>大盤K線</span>
-              <ArrowUp size={11} />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Mobile Fast Jump to TAIEX K-line Chart */}
+              <button
+                onClick={() => taiexSectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                className="sm:hidden text-[10px] font-semibold text-blue-300 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 px-2 py-0.5 rounded-md flex items-center gap-0.5 cursor-pointer"
+              >
+                <span>大盤K線</span>
+                <ArrowUp size={11} />
+              </button>
+              <button
+                onClick={() => retailCtrl.setIsFullscreen((prev) => !prev)}
+                className="sm:hidden p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+                title={retailCtrl.isFullscreen ? '退出全螢幕' : '全螢幕圖表'}
+              >
+                {retailCtrl.isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              </button>
+            </div>
           </div>
+
+          <button
+            onClick={() => retailCtrl.setIsFullscreen((prev) => !prev)}
+            className="hidden sm:inline-flex p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer self-end sm:self-auto"
+            title={retailCtrl.isFullscreen ? '退出全螢幕' : '全螢幕圖表'}
+          >
+            {retailCtrl.isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
         </div>
 
-        {/* Legend: Horizontal scrollable strip on mobile */}
-        <div className="flex items-center gap-3 sm:gap-4 text-[10px] sm:text-xs overflow-x-auto no-scrollbar bg-slate-950/70 border border-slate-800/80 px-2.5 py-1 sm:py-1.5 rounded-lg whitespace-nowrap">
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-3 h-0.5 bg-blue-400 rounded-full inline-block" />
-            <span className="text-slate-300 font-medium">加權指數 [左]</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-2.5 h-2 bg-rose-500/80 rounded-xs inline-block" />
-            <span className="text-slate-300 font-medium">微台散戶偏多 [正值/誘多]</span>
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            <span className="w-2.5 h-2 bg-emerald-500/80 rounded-xs inline-block" />
-            <span className="text-slate-300 font-medium">微台散戶偏空 [負值/軋空]</span>
-          </div>
-          <div className="flex items-center gap-1 text-slate-400 shrink-0">
-            <span className="w-2.5 border-b border-dashed border-slate-400 inline-block" />
-            <span>0% 中軸線</span>
-          </div>
-          <div className="flex items-center gap-1 text-rose-400 shrink-0">
-            <span className="w-2.5 border-b border-dashed border-rose-500 inline-block" />
-            <span>+20% 偏多套牢</span>
-          </div>
-          <div className="flex items-center gap-1 text-emerald-400 shrink-0">
-            <span className="w-2.5 border-b border-dashed border-emerald-500 inline-block" />
-            <span>-20% 主力軋空</span>
-          </div>
-        </div>
 
         {/* Active Inspection Crosshair Inspector Banner (Streamlined Compact HUD) */}
         {activeRetailPoint && (
@@ -1957,37 +2471,31 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
         )}
 
         {/* Dual-Axis SVG Chart: Retail Sentiment vs TAIEX (Height optimized for mobile) */}
-        <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0.5 select-none">
+        <div className={`relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0 sm:p-0.5 select-none ${retailCtrl.isFullscreen ? 'flex-1 flex flex-col min-h-0' : ''}`}>
           {isLoading ? (
-            <div className="h-52 sm:h-72 lg:h-88 flex flex-col items-center justify-center gap-2 text-slate-400">
+            <div className="h-48 sm:h-72 lg:h-88 flex flex-col items-center justify-center gap-2 text-slate-400">
               <RefreshCw size={20} className="animate-spin text-purple-500" />
               <span className="text-xs">載入加權指數與微台散戶多空比中...</span>
             </div>
           ) : error ? (
-            <div className="h-52 sm:h-72 lg:h-88 flex flex-col items-center justify-center gap-2 text-rose-400 p-4 text-center">
+            <div className="h-48 sm:h-72 lg:h-88 flex flex-col items-center justify-center gap-2 text-rose-400 p-4 text-center">
               <AlertTriangle size={20} />
               <span className="text-xs">{error}</span>
             </div>
-          ) : retailChartMetrics && data && data.series.length > 1 ? (
-            <div className="w-full">
+          ) : retailChartMetrics && retailCtrl.visibleSeries.length > 1 ? (
+            <div className={`w-full ${retailCtrl.isFullscreen ? 'flex-1 min-h-0' : ''}`}>
               <svg
-                ref={retailChartSvgRef}
-                viewBox="0 0 900 340"
-                className="w-full h-52 sm:h-72 lg:h-88 touch-none"
-                onPointerDown={(e) => {
-                  try {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                  } catch (_) {}
-                  handleRetailPointerMove(e);
-                }}
-                onPointerMove={handleRetailPointerMove}
-                onPointerUp={(e) => {
-                  try {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                  } catch (_) {}
-                }}
-                onPointerLeave={handleRetailPointerLeave}
-                onPointerCancel={handleRetailPointerLeave}
+                ref={retailCtrl.svgRef}
+                viewBox={`0 0 ${retailLayout.svgW} ${retailLayout.svgH}`}
+                className={`w-full touch-none overscroll-none select-none cursor-crosshair ${
+                  retailCtrl.isFullscreen ? 'h-full' : 'h-auto sm:h-72 lg:h-88'
+                }`}
+                onPointerDown={retailCtrl.handlePointerDown}
+                onPointerMove={retailCtrl.handlePointerMove}
+                onPointerUp={retailCtrl.handlePointerUp}
+                onPointerCancel={retailCtrl.handlePointerCancel}
+                onPointerLeave={retailCtrl.handlePointerLeave}
+                onContextMenu={(e) => e.preventDefault()}
               >
                 <defs>
                   <linearGradient id="retailTaiexGradient" x1="0" y1="0" x2="0" y2="1">
@@ -2006,17 +2514,13 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
                 {(() => {
                   const { count, yTaiexMin, yTaiexMax, yRetailMin, yRetailMax, maxAbsRatio } = retailChartMetrics;
-                  const series = data.series;
-                  const pLeft = 48;
-                  const pRight = 44;
-                  const pTop = 24;
-                  const pBottom = 28;
-                  const svgW = 900;
-                  const svgH = 340;
+                  const series = retailCtrl.visibleSeries;
+                  const { svgW, svgH, pLeft, pRight, pTop, pBottom, fontAxis } = retailLayout;
                   const plotW = svgW - pLeft - pRight;
                   const plotH = svgH - pTop - pBottom;
 
-                  const getX = (idx: number) => pLeft + (idx / (count - 1)) * plotW;
+                  const stepW = plotW / count;
+                  const getX = (idx: number) => pLeft + idx * stepW + stepW / 2;
                   const getYTaiex = (val: number) => {
                     const ratio = (val - yTaiexMin) / (yTaiexMax - yTaiexMin || 1);
                     return pTop + plotH - ratio * plotH;
@@ -2050,9 +2554,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                     }
                   });
 
-                  taiexAreaD += ` L ${pLeft + plotW} ${pTop + plotH} Z`;
+                  taiexAreaD += ` L ${getX(count - 1).toFixed(1)} ${pTop + plotH} Z`;
 
-                  const barWidth = Math.max(2, Math.min(9, (plotW / count) * 0.72));
+                  const barWidth = Math.max(1.8, Math.min(isMobileChart ? 11 : 16, stepW * 0.72));
 
                   const retailTicks = [
                     { val: maxAbsRatio, y: getYRetail(maxAbsRatio) },
@@ -2062,12 +2566,14 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                     { val: -maxAbsRatio, y: getYRetail(-maxAbsRatio) },
                   ];
 
-                  const xTicks = [0, 0.25, 0.5, 0.75, 1].map(r => {
+                  const xTicks = (isMobileChart ? [0, 0.33, 0.67, 1] : [0, 0.25, 0.5, 0.75, 1]).map(r => {
                     const idx = Math.min(count - 1, Math.round(r * (count - 1)));
                     return { x: getX(idx), date: series[idx].date };
                   });
 
-                  const curIdx = activeRetailIndex !== null ? activeRetailIndex : count - 1;
+                  const safeHoverIdx =
+                    retailCtrl.hoverIndex !== null ? Math.min(count - 1, Math.max(0, retailCtrl.hoverIndex)) : null;
+                  const curIdx = safeHoverIdx !== null ? safeHoverIdx : count - 1;
                   const activeX = getX(curIdx);
                   const activeYTaiex = getYTaiex(series[curIdx].taiexClose);
                   const activeYRetail = getYRetail(series[curIdx].retailRatio || 0);
@@ -2102,14 +2608,14 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                             strokeDasharray="5 3"
                             opacity="0.8"
                           />
-                          <text x={pLeft + 4} y={yPlus20 - 3} fill="#f43f5e" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                          <text x={pLeft + 4} y={yPlus20 - 3} fill="#f43f5e" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
                             +20% 偏多套牢
                           </text>
                         </g>
                       )}
 
                       {/* 0% Line text */}
-                      <text x={pLeft + 4} y={y0 - 3} fill="#94a3b8" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                      <text x={pLeft + 4} y={y0 - 3} fill="#94a3b8" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
                         0% 多空分界
                       </text>
 
@@ -2126,20 +2632,20 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                             strokeDasharray="5 3"
                             opacity="0.8"
                           />
-                          <text x={pLeft + 4} y={yMinus20 - 3} fill="#10b981" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                          <text x={pLeft + 4} y={yMinus20 - 3} fill="#10b981" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
                             -20% 主力軋空
                           </text>
                         </g>
                       )}
 
                       {/* Left Y-axis labels: TAIEX */}
-                      <text x={pLeft - 5} y={pTop + 4} textAnchor="end" fill="#3b82f6" fontSize="9" fontWeight="bold" fontFamily="monospace">
+                      <text x={pLeft - 4} y={pTop + 6} textAnchor="end" fill="#3b82f6" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
                         {yTaiexMax.toLocaleString()}
                       </text>
-                      <text x={pLeft - 5} y={y0 + 3} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">
+                      <text x={pLeft - 4} y={y0 + 3} textAnchor="end" fill="#64748b" fontSize={fontAxis} fontFamily="monospace">
                         {Math.round((yTaiexMax + yTaiexMin) / 2).toLocaleString()}
                       </text>
-                      <text x={pLeft - 5} y={pTop + plotH} textAnchor="end" fill="#3b82f6" fontSize="9" fontWeight="bold" fontFamily="monospace">
+                      <text x={pLeft - 4} y={pTop + plotH} textAnchor="end" fill="#3b82f6" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
                         {yTaiexMin.toLocaleString()}
                       </text>
 
@@ -2147,11 +2653,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                       {retailTicks.map((t, i) => (
                         <text
                           key={i}
-                          x={pLeft + plotW + 5}
+                          x={pLeft + plotW + 4}
                           y={t.y + 3}
                           textAnchor="start"
                           fill={t.val > 0 ? '#f43f5e' : t.val < 0 ? '#10b981' : '#94a3b8'}
-                          fontSize="8.5"
+                          fontSize={fontAxis}
                           fontWeight="bold"
                           fontFamily="monospace"
                         >
@@ -2170,12 +2676,13 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
 
                         return (
                           <rect
-                            key={i}
+                            key={pt.date}
                             x={x}
                             y={barY}
                             width={barWidth}
                             height={barH}
                             fill={isPositive ? 'url(#retailBullishBarGrad)' : 'url(#retailBearishBarGrad)'}
+                            opacity={safeHoverIdx === null || i === safeHoverIdx ? 1 : 0.85}
                             rx="1"
                           />
                         );
@@ -2186,7 +2693,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                       <path d={taiexLineD} fill="none" stroke="#3b82f6" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
 
                       {/* Path 2: Retail Ratio Curve Line (Purple / Violet) */}
-                      <path d={retailSplineD} fill="none" stroke="#c084fc" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" opacity="0.9" />
+                      <path d={retailSplineD} fill="none" stroke="#c084fc" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" opacity="0.9" />
 
                       {/* X-axis baseline */}
                       <line x1={pLeft} y1={pTop + plotH} x2={pLeft + plotW} y2={pTop + plotH} stroke="#334155" strokeWidth="1" />
@@ -2196,45 +2703,134 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         <text
                           key={i}
                           x={t.x}
-                          y={pTop + plotH + 16}
+                          y={pTop + plotH + 14}
                           textAnchor={i === 0 ? 'start' : i === xTicks.length - 1 ? 'end' : 'middle'}
                           fill="#64748b"
-                          fontSize="8.5"
+                          fontSize={fontAxis}
                           fontFamily="monospace"
                         >
                           {t.date.slice(5)}
                         </text>
                       ))}
 
-                      {/* Active Tracking Crosshair Line */}
-                      <line
-                        x1={activeX}
-                        y1={pTop}
-                        x2={activeX}
-                        y2={pTop + plotH}
-                        stroke="#94a3b8"
-                        strokeWidth="1.2"
-                        strokeDasharray="3 3"
-                        opacity="0.9"
-                      />
+                      {/* Interactive Crosshair (shown on hover or when locked) */}
+                      {safeHoverIdx !== null && (
+                        <g>
+                          <line
+                            x1={activeX}
+                            y1={pTop}
+                            x2={activeX}
+                            y2={pTop + plotH}
+                            stroke="rgba(255, 255, 255, 0.45)"
+                            strokeWidth="1.1"
+                            strokeDasharray="3 3"
+                          />
+                          <line
+                            x1={pLeft}
+                            y1={activeYTaiex}
+                            x2={pLeft + plotW}
+                            y2={activeYTaiex}
+                            stroke="rgba(255, 255, 255, 0.35)"
+                            strokeWidth="0.9"
+                            strokeDasharray="3 3"
+                          />
 
-                      {/* Active Dots on Paths */}
-                      <circle cx={activeX} cy={activeYTaiex} r="4" fill="#3b82f6" stroke="#ffffff" strokeWidth="1.8" />
-                      <circle cx={activeX} cy={activeYRetail} r="4.5" fill="#c084fc" stroke="#ffffff" strokeWidth="1.8" />
+                          {/* Left Axis TAIEX Tag */}
+                          <rect x={1} y={activeYTaiex - 8} width={pLeft - 3} height={16} rx={3} fill="#2563eb" />
+                          <text
+                            x={pLeft - 4}
+                            y={activeYTaiex + 3.2}
+                            textAnchor="end"
+                            fill="#ffffff"
+                            fontSize={fontAxis}
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {Math.round(series[curIdx].taiexClose).toLocaleString()}
+                          </text>
 
-                      {/* Floating In-Chart Tooltip Capsule */}
-                      <g transform={`translate(${Math.max(pLeft + 50, Math.min(pLeft + plotW - 50, activeX))}, ${pTop + 10})`}>
-                        <rect x="-48" y="-9" width="96" height="18" rx="4" fill="#0f172a" fillOpacity="0.92" stroke="#334155" strokeWidth="0.8" />
-                        <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
-                          {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].retailRatio > 0 ? `+${series[curIdx].retailRatio}%` : `${series[curIdx].retailRatio}%`}
-                        </text>
-                      </g>
+                          {/* Date Tag on Bottom Axis */}
+                          <rect
+                            x={Math.max(pLeft, Math.min(pLeft + plotW - 52, activeX - 26))}
+                            y={pTop + plotH + 2}
+                            width={52}
+                            height={15}
+                            rx={3}
+                            fill="#1e293b"
+                          />
+                          <text
+                            x={Math.max(pLeft + 26, Math.min(pLeft + plotW - 26, activeX))}
+                            y={pTop + plotH + 12.5}
+                            textAnchor="middle"
+                            fill="#e2e8f0"
+                            fontSize={fontAxis}
+                            fontWeight="bold"
+                            fontFamily="monospace"
+                          >
+                            {series[curIdx].date.slice(5)}
+                          </text>
+
+                          {/* Active Dots on Paths */}
+                          <circle cx={activeX} cy={activeYTaiex} r="4" fill="#3b82f6" stroke="#ffffff" strokeWidth="1.8" />
+                          <circle cx={activeX} cy={activeYRetail} r="4.5" fill="#c084fc" stroke="#ffffff" strokeWidth="1.8" />
+
+                          {/* Floating In-Chart Tooltip Capsule */}
+                          <g transform={`translate(${Math.max(pLeft + 54, Math.min(pLeft + plotW - 54, activeX))}, ${pTop + 10})`}>
+                            <rect x="-52" y="-9" width="104" height="18" rx="4" fill="#0f172a" fillOpacity="0.92" stroke="#334155" strokeWidth="0.8" />
+                            <text x="0" y="3.5" textAnchor="middle" fill="#f8fafc" fontSize={fontAxis} fontWeight="bold" fontFamily="monospace">
+                              {series[curIdx].taiexClose.toLocaleString()} / {series[curIdx].retailRatio > 0 ? `+${series[curIdx].retailRatio}%` : `${series[curIdx].retailRatio}%`}
+                            </text>
+                          </g>
+                        </g>
+                      )}
+
+                      {/* Mobile 1.5-second Long-Press Progress Ring */}
+                      {retailCtrl.longPressRing && (() => {
+                        const rx = Math.max(pLeft + 22, Math.min(pLeft + plotW - 22, retailCtrl.longPressRing.x));
+                        const ry = Math.max(22, Math.min(svgH - 22, retailCtrl.longPressRing.y));
+                        const ringR = isMobileChart ? 15 : 17;
+                        const circ = 2 * Math.PI * ringR;
+                        const dashOffset = circ * (1 - retailCtrl.longPressRing.progress);
+                        return (
+                          <g transform={`translate(${rx}, ${ry})`} pointerEvents="none">
+                            <circle r={ringR + 3} fill="rgba(15, 23, 42, 0.85)" />
+                            <circle r={ringR} fill="none" stroke="rgba(148, 163, 184, 0.35)" strokeWidth="3" />
+                            <circle
+                              r={ringR}
+                              fill="none"
+                              stroke={retailCtrl.longPressRing.exiting ? '#fb7185' : '#f59e0b'}
+                              strokeWidth="3"
+                              strokeLinecap="round"
+                              strokeDasharray={circ}
+                              strokeDashoffset={dashOffset}
+                              transform="rotate(-90)"
+                            />
+                          </g>
+                        );
+                      })()}
                     </g>
                   );
                 })()}
               </svg>
             </div>
           ) : null}
+
+          {/* Bottom status bar for zoom & pan guidance */}
+          <div className="px-3 py-1.5 bg-slate-950/90 border-t border-slate-800/80 text-[11px] text-slate-500 flex items-center justify-between">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span>滾輪/雙指縮放</span>
+              <span>·</span>
+              <span>拖曳平移歷史散戶多空比</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={retailCtrl.resetViewport}
+                className="text-blue-400 hover:text-blue-300 font-medium text-[11px] cursor-pointer"
+              >
+                重置視角
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -2250,9 +2846,6 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
               <h3 className="text-xs sm:text-sm lg:text-base font-extrabold text-slate-100 tracking-tight">
                 大盤最新{instSummary.days}天三大法人買賣超金額
               </h3>
-              <span className="text-[9px] sm:text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                TWSE BFI82U 官方 (億元)
-              </span>
             </div>
 
             <div className="flex items-center justify-end gap-2 flex-wrap">
@@ -2301,9 +2894,6 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
             <div className="flex items-center gap-1.5 shrink-0">
               <span className="w-2.5 h-2.5 rounded-xs bg-purple-500 inline-block" />
               <span className="text-purple-300 font-semibold">自營商 (紫色)</span>
-            </div>
-            <div className="flex items-center gap-2 text-slate-400 shrink-0 ml-auto text-[10px]">
-              <span>0軸以上(+)買超 / 以下(-)賣超</span>
             </div>
           </div>
 
@@ -2381,11 +2971,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
           )}
 
           {/* Stacked Bar Chart Visualization */}
-          <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-1 select-none">
+          <div className="relative w-full overflow-hidden bg-slate-950/80 border border-slate-800/80 rounded-lg p-0 sm:p-1 select-none">
             <svg
               ref={instBarSvgRef}
-              viewBox="0 0 900 300"
-              className="w-full h-60 sm:h-76 lg:h-88 touch-none select-none cursor-crosshair"
+              viewBox={`0 0 ${instLayout.svgW} ${instLayout.svgH}`}
+              className="w-full h-auto sm:h-76 lg:h-88 touch-none select-none cursor-crosshair"
               onPointerDown={(e) => {
                 try {
                   e.currentTarget.setPointerCapture(e.pointerId);
@@ -2403,12 +2993,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
             >
               {(() => {
                 const count = institutional30d.length;
-                const pLeft = 52;
-                const pRight = 16;
-                const pTop = 18;
-                const pBottom = 26;
-                const plotW = 900 - pLeft - pRight;
-                const plotH = 300 - pTop - pBottom;
+                const { svgW, svgH, pLeft, pRight, pTop, pBottom, fontAxis } = instLayout;
+                const plotW = svgW - pLeft - pRight;
+                const plotH = svgH - pTop - pBottom;
 
                 const maxAbs = Math.max(
                   50,
@@ -2437,7 +3024,9 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                 const toY = (v: number) => y0 - (v / maxAbs) * (plotH / 2);
 
                 const gridVals = [maxAbs, maxAbs / 2, 0, -maxAbs / 2, -maxAbs];
-                const xLabelIdxs = [0, Math.floor(count * 0.25), Math.floor(count * 0.5), Math.floor(count * 0.75), count - 1];
+                const xLabelIdxs = isMobileChart
+                  ? [0, Math.floor(count * 0.33), Math.floor(count * 0.67), count - 1]
+                  : [0, Math.floor(count * 0.25), Math.floor(count * 0.5), Math.floor(count * 0.75), count - 1];
 
                 const singleColor =
                   instParty === 'foreign'
@@ -2462,11 +3051,11 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                               strokeDasharray={gv === 0 ? 'none' : '4 4'}
                             />
                             <text
-                              x={pLeft - 6}
+                              x={pLeft - 4}
                               y={gy + 3}
                               textAnchor="end"
                               fill={gv > 0 ? '#cbd5e1' : gv < 0 ? '#94a3b8' : '#e2e8f0'}
-                              fontSize="8.5"
+                              fontSize={fontAxis}
                               fontWeight="bold"
                               fontFamily="monospace"
                             >
@@ -2479,7 +3068,7 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                       {institutional30d.map((item, idx) => {
                         const groupX = pLeft + idx * stepW;
                         const isActive = activeInstPoint?.date === item.date;
-                        const barW = Math.max(6, stepW * 0.72);
+                        const barW = Math.max(isMobileChart ? 4 : 6, stepW * 0.72);
                         const bx = groupX + (stepW - barW) / 2;
 
                         if (instParty === 'total') {
@@ -2565,10 +3154,10 @@ export const MarketMarginMaintenance: React.FC<MarketMarginMaintenanceProps> = (
                         <text
                           key={i}
                           x={pLeft + idx * stepW + stepW / 2}
-                          y={pTop + plotH + 16}
+                          y={pTop + plotH + 14}
                           textAnchor={i === 0 ? 'start' : i === xLabelIdxs.length - 1 ? 'end' : 'middle'}
                           fill="#64748b"
-                          fontSize="8.5"
+                          fontSize={fontAxis}
                           fontFamily="monospace"
                         >
                           {institutional30d[idx].date.slice(5)}
